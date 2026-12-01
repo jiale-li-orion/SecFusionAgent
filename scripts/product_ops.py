@@ -425,6 +425,7 @@ class ProductOps:
                 staging / "manifest.json",
                 {
                     "created_at": now(),
+                    "project": self.project,
                     "release": release,
                     "schema": self.schema(),
                     "sha256": {p.name: digest(p) for p in staging.iterdir()},
@@ -550,6 +551,8 @@ class ProductOps:
     def restore(self, backup: Path) -> dict[str, Any]:
         self.require_empty()
         manifest = read_json(backup / "manifest.json")
+        if manifest.get("project") == self.project:
+            raise OpsError("restore requires a different project from the backup source")
         release = manifest["release"]
         self.check_image_ids(release)
         for name in ("database.dump", "artifacts.tar"):
