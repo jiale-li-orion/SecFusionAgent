@@ -40,6 +40,7 @@ x-app-runtime: &app-runtime
   build: *app-build
   image: ${SECFUSION_APP_IMAGE:-secfusion-app:production}
   restart: unless-stopped
+  init: true
   entrypoint: ["/app/deploy/runtime-entrypoint.sh"]
   environment: *app-env
   volumes:

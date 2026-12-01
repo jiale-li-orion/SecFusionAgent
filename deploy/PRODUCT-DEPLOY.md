@@ -158,7 +158,8 @@ Use a second clean revision to exercise the next release. To roll back, pass the
 previous release receipt as `rollback --receipt <file>`. The command checks
 recorded image IDs and live Alembic revisions before changing services. If the
 revision differs, create a fresh project with a different loopback port and run
-`restore --backup <directory>`. The backup command stops application writers
+`restore --backup <directory>`. The Compose init process forwards shutdown signals to scheduler and worker processes.
+The backup command stops application writers
 before taking the paired PostgreSQL dump and evidence archive. Restore verifies
 both checksums before starting PostgreSQL and refuses a target with existing
 containers or volumes. Run `python -m scripts.product_ops_fixture verify` in the
