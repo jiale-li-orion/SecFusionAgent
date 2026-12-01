@@ -32,7 +32,7 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --dev --frozen
+        run: uv sync --dev --locked
 
       - name: Run lint gate
         run: make lint
@@ -55,7 +55,7 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --dev --frozen
+        run: uv sync --dev --locked
 
       - name: Run typecheck gate
         run: make typecheck
@@ -78,10 +78,13 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --dev --frozen
+        run: uv sync --dev --locked
 
       - name: Run test gate
         run: make test
+
+      - name: Verify retained evaluation documentation
+        run: make evidence-doc-check
 
   deployment:
     name: Deployment contract

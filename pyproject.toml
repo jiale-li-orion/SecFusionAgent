@@ -42,7 +42,7 @@ include = ["apps*", "packages*"]
 [tool.pytest.ini_options]
 addopts = "-ra"
 asyncio_mode = "auto"
-testpaths = ["packages", "tests"]
+testpaths = ["apps", "packages", "tests"]
 markers = [
   "integration: requires local infrastructure or a real external service",
 ]

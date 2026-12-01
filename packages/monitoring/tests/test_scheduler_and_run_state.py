@@ -579,9 +579,19 @@ async def test_scheduler_can_select_explicit_due_source_subset() -> None:
         await engine.dispose()
 
 
-@pytest.mark.parametrize("operator_owned", [False, True])
+@pytest.mark.parametrize(
+    ("trigger", "operator_owned", "should_requeue"),
+    [
+        ("scheduled", False, True),
+        ("scheduled", True, False),
+        ("on_demand", False, False),
+        ("investigation", False, False),
+    ],
+)
 @pytest.mark.asyncio
-async def test_stale_running_run_is_requeued_with_new_outbox_event(operator_owned: bool) -> None:
+async def test_stale_running_run_is_requeued_with_new_outbox_event(
+    trigger: str, operator_owned: bool, should_requeue: bool
+) -> None:
     engine, factory = await _database()
     now = datetime(2026, 9, 25, 5, 0, tzinfo=UTC)
     definitions = load_source_definitions(Path("config/sources"))
@@ -595,7 +605,7 @@ async def test_stale_running_run_is_requeued_with_new_outbox_event(operator_owne
                 AcquisitionRunModel(
                     run_id="stale-run",
                     source_id=source.source_id,
-                    trigger="scheduled",
+                    trigger=trigger,
                     parent_run_id=None,
                     query_spec={"execution_driver": "operator"} if operator_owned else {},
                     status="running",
@@ -614,7 +624,7 @@ async def test_stale_running_run_is_requeued_with_new_outbox_event(operator_owne
                 timeout_seconds=15 * 60,
                 run_ids={"stale-run"},
             )
-        assert recovered == ([] if operator_owned else ["stale-run"])
+        assert recovered == (["stale-run"] if should_requeue else [])
         async with factory() as session:
             run = await session.get(AcquisitionRunModel, "stale-run")
             events = list(
@@ -623,9 +633,9 @@ async def test_stale_running_run_is_requeued_with_new_outbox_event(operator_owne
                 )
             )
             assert run is not None
-            assert run.status == ("running" if operator_owned else "queued")
-            assert (run.started_at is not None) == operator_owned
-            assert len(events) == (0 if operator_owned else 1)
+            assert run.status == ("queued" if should_requeue else "running")
+            assert (run.started_at is not None) == (not should_requeue)
+            assert len(events) == (1 if should_requeue else 0)
     finally:
         await engine.dispose()
 

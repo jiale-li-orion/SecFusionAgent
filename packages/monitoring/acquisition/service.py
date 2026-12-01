@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -61,7 +62,7 @@ class AcquisitionService:
                 acquisition_run_id=run_id,
                 trigger=trigger,
             )
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             async with self._session_factory() as session, session.begin():
                 run = await session.get(AcquisitionRunModel, run_id)
                 if run is None:
