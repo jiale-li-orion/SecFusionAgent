@@ -172,3 +172,9 @@ startup leaves a private `last-attempt.json` and the previous paired backup
 available for diagnosis. Keep the receipts and remove only the temporary drill
 projects and their volumes. This drill uses the existing reachability and backlog
 signals. Formal HTTPS and notification delivery remain separate acceptance checks.
+
+For an isolated rehearsal with images already built on training machine 2, pass
+`release --prepared --ref "$ref"`. The command requires revision-labelled app
+and Web images and records their IDs and `build_mode=prepared`. Record their
+build inputs separately. This rehearsal can validate release and restore even
+when the standard image build is being investigated.

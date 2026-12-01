@@ -445,7 +445,7 @@ class ProductOps:
         write_json(self.current, result)
         return {**result, "receipt": str(path)}
 
-    def release(self, ref: str) -> dict[str, Any]:
+    def release(self, ref: str, *, prepared: bool = False) -> dict[str, Any]:
         if self.git("status", "--porcelain") or self.git("rev-parse", "HEAD") != ref:
             raise OpsError("release ref must equal full HEAD SHA of a clean worktree")
         previous = read_json(self.current) if self.current.exists() else None
@@ -463,8 +463,29 @@ class ProductOps:
             "postgres_image": PG_IMAGE,
         }
         self.command("config", "--quiet", release=images)
-        targets = ("postgres", "api", "product-web") if previous is None else ("api", "product-web")
-        self.command("build", *targets, release=images, timeout=1800)
+        if prepared:
+            for image in (images["app_image"], images["web_image"]):
+                revision = subprocess.check_output(
+                    [
+                        "docker",
+                        "image",
+                        "inspect",
+                        "--format",
+                        '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+                        image,
+                    ],
+                    env=self.env,
+                    text=True,
+                    timeout=15,
+                ).strip()
+                if revision != ref:
+                    raise OpsError(f"prepared image {image} has an unexpected source revision")
+        else:
+            targets = (
+                ("postgres", "api", "product-web") if previous is None else ("api", "product-web")
+            )
+            self.command("build", *targets, release=images, timeout=1800)
+        images["build_mode"] = "prepared" if prepared else "compose"
         for name in ("app", "web", "postgres"):
             images[f"{name}_id"] = self.image_id(images[f"{name}_image"])
         backup = None
@@ -595,7 +616,13 @@ def main() -> int:
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--port", required=True, type=int)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("release").add_argument("--ref", required=True)
+    release = commands.add_parser("release")
+    release.add_argument("--ref", required=True)
+    release.add_argument(
+        "--prepared",
+        action="store_true",
+        help="use prebuilt revision-labelled images installed on this host",
+    )
     commands.add_parser("check")
     commands.add_parser("backup")
     commands.add_parser("rollback").add_argument("--receipt", required=True, type=Path)
@@ -606,7 +633,7 @@ def main() -> int:
         ops = ProductOps(args.project, args.env_file, args.output_dir, args.port)
         with ops.locked():
             if args.command == "release":
-                result = ops.release(args.ref)
+                result = ops.release(args.ref, prepared=args.prepared)
             elif args.command == "check":
                 result = ops.check()
             elif args.command == "backup":
