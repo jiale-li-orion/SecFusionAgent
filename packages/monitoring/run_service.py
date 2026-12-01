@@ -285,8 +285,9 @@ async def recover_stale_acquisition_runs(
     statement = (
         select(AcquisitionRunModel)
         .where(
-            # Operator backfills own their lifecycle and have no Celery consumer.
-            # Requeueing one would overlap its ingestion and lose its query semantics.
+            # Only scheduled collections have a discover worker and cursor contract.
+            # Direct queries and operator backfills retain their own execution path.
+            AcquisitionRunModel.trigger == AcquisitionTrigger.SCHEDULED.value,
             func.coalesce(AcquisitionRunModel.query_spec["execution_driver"].as_string(), "worker")
             != "operator",
             or_(
@@ -297,7 +298,6 @@ async def recover_stale_acquisition_runs(
                 ),
                 (
                     (AcquisitionRunModel.status == "queued")
-                    & (AcquisitionRunModel.trigger == "scheduled")
                     & (AcquisitionRunModel.created_at <= threshold)
                     & ~recent_or_pending_delivery
                 ),

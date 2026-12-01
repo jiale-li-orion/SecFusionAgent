@@ -113,3 +113,62 @@ Production `product-web` serves the public Product entry and account sign-in. Pr
 The browser entry serves the live product. Evaluation and competition records remain backend engineering capabilities; demo and frozen-proof navigation are not exposed in the application.
 
 The product Nginx emits browser hardening headers (CSP, frame denial, no-sniff, no-referrer, and a restrictive Permissions-Policy). HSTS belongs to the TLS terminator because this container intentionally speaks plain HTTP behind that boundary; configure `Strict-Transport-Security` on the public HTTPS listener after the hostname and certificate are fixed.
+
+## Isolated release and restore drill on training machine 2
+
+Use a dedicated Docker context or Unix socket on training machine 2 and confirm
+`docker info` and `docker compose version`. Place the worktree, Docker data root,
+caches and drill output on the personal data disk. For a private rootless Docker
+instance use a foreground supervisor with a cleanup trap and a task-specific
+socket. Keep the Docker data root free of inherited default ACLs if the filesystem
+applies them. Use an unprivileged free port for each instance.
+
+Create a private output directory and an env file containing only
+`SECFUSION_POSTGRES_PASSWORD=<random URL-safe value>` (mode 0600). Use a clean
+worktree and the current full commit SHA. Optional Compose image overrides are
+`SECFUSION_PYTHON_BASE_IMAGE`, `SECFUSION_NODE_BASE_IMAGE`,
+`SECFUSION_NGINX_BASE_IMAGE`, and `SECFUSION_REDIS_IMAGE` for an approved registry.
+Use the same Redis image throughout one drill.
+
+```bash
+ref="$(git rev-parse HEAD)"
+ops=(python3 -m scripts.product_ops --project secfusion-ops-drill-a \
+     --env-file "$DRILL_ENV" --output-dir "$DRILL_OUT" --port 18443)
+"${ops[@]}" release --ref "$ref"
+"${ops[@]}" check
+"${ops[@]}" backup
+```
+
+The command uses the production topology with isolated volumes, a loopback port,
+single-process workers, an empty source catalog, and model and editorial work
+disabled. It writes the current manifest only after the candidate passes the
+post-start check. A project lock serializes operations in its private output
+directory. Use one output directory for a project throughout the exercise.
+
+For the evidence sample, run `python -m scripts.product_ops_fixture seed` inside
+the drill's API container, then repeat `backup` and record the resulting evidence
+reference and SHA-256. The fixture is a public synthetic document and the command
+requires the drill marker in the container. For the fault check, stop only the
+drill's `worker-collection`, run `check` to observe the missing queue consumer,
+then start it and repeat the check. A Celery control response is a point-in-time
+observation. Fixtures for queued-run recovery exercise the durable replay
+contract separately.
+
+Use a second clean revision to exercise the next release. To roll back, pass the
+previous release receipt as `rollback --receipt <file>`. The command checks
+recorded image IDs and live Alembic revisions before changing services. If the
+revision differs, create a fresh project with a different loopback port and run
+`restore --backup <directory>`. The backup command stops application writers
+before taking the paired PostgreSQL dump and evidence archive. Restore verifies
+both checksums before starting PostgreSQL and refuses a target with existing
+containers or volumes. Run `python -m scripts.product_ops_fixture verify` in the
+restored API container and compare the evidence reference and hash with the
+pre-backup receipt. The proxied `/api/v1/evidence/<reference>` should return the
+same artifact hash.
+
+Use the printed project name and the saved `drill-compose.json` with the
+production Compose file for scoped `exec`, `stop`, `start`, and cleanup. A failed
+startup leaves a private `last-attempt.json` and the previous paired backup
+available for diagnosis. Keep the receipts and remove only the temporary drill
+projects and their volumes. This drill uses the existing reachability and backlog
+signals. Formal HTTPS and notification delivery remain separate acceptance checks.
