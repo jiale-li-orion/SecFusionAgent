@@ -94,3 +94,29 @@ def test_project_lock_rejects_second_writer(ops: ProductOps) -> None:
     override = json.loads(ops.override.read_text())
     assert override["services"]["scheduler"]["restart"] == "no"
     assert ops.env["SECFUSION_BACKGROUND_LLM_ENABLED"] == "false"
+
+
+def test_failed_upgrade_backup_restores_previous_service_before_candidate_start(
+    ops: ProductOps,
+) -> None:
+    previous = {
+        "git_sha": "a" * 40,
+        "app_image": "old-app",
+        "web_image": "old-web",
+        "postgres_image": "postgres",
+    }
+    write_json(ops.current, previous)
+    ref = "b" * 40
+    with (
+        patch.object(ops, "git", side_effect=["", ref]),
+        patch.object(ops, "check_image_ids"),
+        patch.object(ops, "command"),
+        patch.object(ops, "image_id", return_value="fixture-image"),
+        patch.object(ops, "quiesce"),
+        patch.object(ops, "snapshot", side_effect=OpsError("backup failed")),
+        patch.object(ops, "start") as start,
+        pytest.raises(OpsError, match="backup failed"),
+    ):
+        ops.release(ref)
+    start.assert_called_once_with(previous)
+    assert json.loads(ops.current.read_text()) == previous
