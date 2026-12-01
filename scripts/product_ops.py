@@ -341,6 +341,23 @@ class ProductOps:
             release=release,
             timeout=150,
         )
+        recorded = {
+            "api": release["app_id"],
+            "worker": release["app_id"],
+            "worker-collection": release["app_id"],
+            "product-web": release["web_id"],
+            "postgres": release["postgres_id"],
+        }
+        for service, expected in recorded.items():
+            container = self.command("ps", "-q", service)
+            image = subprocess.check_output(
+                ["docker", "inspect", "--format", "{{.Image}}", container],
+                env=self.env,
+                text=True,
+                timeout=15,
+            ).strip()
+            if image != expected:
+                raise OpsError(f"running {service} image differs from its release")
         end = time.monotonic() + 30
         while True:
             try:
@@ -454,7 +471,12 @@ class ProductOps:
         if previous is not None:
             self.check_image_ids(previous)
             self.quiesce(previous)
-            backup = self.snapshot(previous)
+            try:
+                backup = self.snapshot(previous)
+            except (OpsError, OSError, subprocess.SubprocessError, tarfile.TarError):
+                # Neither migration nor candidate startup ran, so the old schema is intact.
+                self.start(previous)
+                raise
         write_json(
             self.directory / "last-attempt.json",
             {
