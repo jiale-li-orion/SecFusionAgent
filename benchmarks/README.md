@@ -1,23 +1,23 @@
 # Benchmark evidence maintenance
 
 <!-- BEGIN GENERATED EVALUATION STATUS -->
-## Current formal evaluation evidence (generated)
+## Retained formal evaluation evidence (generated)
 
 This block is rendered from `benchmarks/**/current*.json`. Run `make evidence-doc` after benchmark changes; `make evidence-doc-check` fails when Markdown drifts from structured evidence.
 
-| Finals target | Metric | Observed | Threshold | Status |
+| Retained numeric target | Metric | Observed | Threshold | Status |
 | --- | --- | ---: | ---: | --- |
 | `source_category_coverage` | `m1.source_category_count` | 8 | >= 7 | **pass** |
 | `enrichment_precision` | `m3.micro_precision` | 99.659% | >= 95.000% | **pass** |
 | `enrichment_recall` | `m3.micro_recall` | 99.659% | >= 95.000% | **pass** |
 | `qa_accuracy` | `m6.answer_accuracy` | 100.000% | >= 95.000% | **pass** |
-| `qa_interactive_latency` | `m6.interactive_latency_seconds` | 4.032s | <= 5.000s | **pass** |
+| `qa_interactive_latency` | `m6.interactive_latency_seconds` | 3.655s | <= 5.000s | **pass** |
 
-Current CompetitionReport: `2735331f-1f7d-419c-80d2-72c4ce157b5f` on `deployment:0e16e1b574d5b6383434e7fc80f64cc4`.
+Retained CompetitionReport: `eb0a1c43-a786-434e-904a-fd976d751105` on `deployment:2713f58f83915b2d0d0a9621ed4b7ac7`, generated `2026-10-08T15:37:32.851706Z`; not a re-evaluation of current HEAD.
 
 M1 fixed window `2026-10-01T10:00:00+00:00` → `2026-10-01T14:02:00+00:00`: 12/12 evaluable samples, p50 357.709s (5.96min), p95 7241.893s (2.01h), within 6h 100.000%; source categories=8.
 
-Selected M3 runs aggregate to TP=292, FP=1, FN=1, precision=99.659%, recall=99.659%. Controlled engineering recovery `engineering-fault-recovery@4` is 100.000% across 3 cases.
+Selected M3 runs aggregate to TP=292, FP=1, FN=1, precision=99.659%, recall=99.659%. Controlled engineering recovery `engineering-fault-recovery@6` is 100.000% across 3 cases.
 
 Evaluation areas not selected into the current CompetitionReport: `M2 parser/entity/evidence diagnostics`, `Agent runtime`, `Long Investigation completion`, `Security adversarial hard gates`, `Security adversarial breadth`. Their separate controlled/diagnostic evidence is not mixed into the report's six-run formal profile.
 

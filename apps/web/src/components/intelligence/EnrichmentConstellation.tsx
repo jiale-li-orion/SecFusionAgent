@@ -1,129 +1,187 @@
 import { useState } from 'react'
-import { AnimatePresence, motion } from 'motion/react'
+import { ChevronDown } from '../ui/icons'
+import { Button } from '../ui/button'
+import { EvidenceCapsules } from './KnowledgeSurfaces'
+import { evidenceFieldLabel, formatValue } from '../../lib/intelligencePresentation'
 
-import { type IntelligenceEnrichmentState, type KnowledgeClaim } from '../../lib/api'
+import { type IntelligenceEnrichmentState, type KnowledgeRelation, type KnowledgeClaim } from '../../lib/api'
 import { useI18n } from '../../lib/i18n'
 
 const enrichmentDimensions = [
-  { key: 'identity', label: 'IDENTITY', test: /title|description|status|assigner|identifier|cve/i },
-  { key: 'severity', label: 'SEVERITY', test: /cvss|severity|score/i },
-  { key: 'weakness', label: 'WEAKNESS', test: /weakness|cwe/i },
-  { key: 'product_package', label: 'PRODUCT / PACKAGE', test: /product|package|vendor|component/i },
-  { key: 'version_applicability', label: 'VERSION APPLICABILITY', test: /version|affected|not_affected|fixed|under_investigation|applicab/i },
-  { key: 'fix_remediation', label: 'FIX / REMEDIATION', test: /fix|remediation|patch|upgrade|commit/i },
-  { key: 'exploit_state', label: 'EXPLOIT STATE', test: /exploit|kev|poc|weapon/i },
-  { key: 'exploit_likelihood', label: 'EXPLOIT LIKELIHOOD', test: /epss|likelihood|probab/i },
-  { key: 'advisory_reference', label: 'ADVISORY / REFERENCE', test: /advisory|reference|url|bulletin/i },
-  { key: 'asset_exposure', label: 'ASSET EXPOSURE', test: /asset|exposure|internet|deployment/i },
-  { key: 'research_paper', label: 'RESEARCH / PAPER', test: /research|paper|academic|publication/i },
-  { key: 'incident_context', label: 'INCIDENT CONTEXT', test: /incident|campaign|attack|observed_in_the_wild/i },
+  { key: 'identity', label: 'Identity', zh: '漏洞身份' },
+  { key: 'severity', label: 'Severity', zh: '严重性' },
+  { key: 'weakness', label: 'Weakness', zh: '漏洞类型' },
+  { key: 'product_package', label: 'Product / package', zh: '产品与软件包' },
+  { key: 'version_applicability', label: 'Version applicability', zh: '版本适用性' },
+  { key: 'fix_remediation', label: 'Fix / remediation', zh: '修复与缓解' },
+  { key: 'exploit_state', label: 'Exploit state', zh: '公开利用证据' },
+  { key: 'exploit_likelihood', label: 'Exploit likelihood', zh: '利用可能性' },
+  { key: 'advisory_reference', label: 'Advisory / reference', zh: '公告与参考资料' },
+  { key: 'asset_exposure', label: 'Asset exposure', zh: '资产暴露' },
+  { key: 'research_paper', label: 'Research / paper', zh: '相关研究' },
+  { key: 'incident_context', label: 'Incident context', zh: '事件背景' },
 ] as const
 
-type EnrichmentVisualStatus = IntelligenceEnrichmentState['dimensions'][number]['status'] | 'unavailable'
+type EnrichmentVisualStatus = IntelligenceEnrichmentState['dimensions'][number]['status'] | 'not_materialized'
 
-export function EnrichmentConstellation({ claims, cveId, state, stateLoading, stateError }: { claims: KnowledgeClaim[]; cveId: string; state: IntelligenceEnrichmentState | null; stateLoading: boolean; stateError: boolean }) {
+export function EnrichmentConstellation({
+  claims,
+  relations,
+  cveId,
+  state,
+  stateLoading,
+  stateError,
+  onEvidence,
+}: {
+  claims: KnowledgeClaim[]
+  relations: KnowledgeRelation[]
+  cveId: string
+  state: IntelligenceEnrichmentState | null
+  stateLoading: boolean
+  stateError: boolean
+  onEvidence: (ref: string) => void
+}) {
   const { text } = useI18n()
   const [focusedDimension, setFocusedDimension] = useState<string | null>(null)
   const stateByDimension = new Map(state?.dimensions.map((item) => [item.dimension, item]) ?? [])
   const dimensions = enrichmentDimensions.map((dimension) => {
-    const matchedClaims = claims.filter((claim) => dimension.test.test(claim.predicate))
     const authoritativeState = stateByDimension.get(dimension.key)
-    const status: EnrichmentVisualStatus = authoritativeState?.status ?? 'unavailable'
+    const factRefs = new Set(authoritativeState?.accepted_fact_refs ?? [])
+    const matchedClaims = claims.filter((claim) => factRefs.has(`claim:${claim.claim_id}`))
+    const matchedRelations = relations.filter((relation) => factRefs.has(`relation:${relation.relation_id}`))
+    const status: EnrichmentVisualStatus = authoritativeState?.status ?? 'not_materialized'
     return {
       ...dimension,
       status,
       authoritativeState,
       matchedClaims,
+      matchedRelations,
     }
   })
-  const counts = dimensions.reduce<Record<EnrichmentVisualStatus, number>>((acc, item) => {
-    acc[item.status] += 1
-    return acc
-  }, { resolved: 0, conflict: 0, unknown: 0, missing: 0, unavailable: 0 })
+  const counts = dimensions.reduce<Record<EnrichmentVisualStatus, number>>(
+    (acc, item) => {
+      acc[item.status] += 1
+      return acc
+    },
+    { resolved: 0, conflict: 0, unknown: 0, missing: 0, not_materialized: 0 },
+  )
   const focused = dimensions.find((item) => item.key === focusedDimension) ?? null
 
   return (
-    <section className={`enrichment-constellation ${focused ? 'dimension-focused' : ''}`}>
-      <div className="enrichment-head">
-        <div><small>ENRICHMENT-V1</small><strong>12-DIMENSION EVIDENCE CONSTELLATION</strong></div>
-        <span>{stateLoading
-          ? text('解析权威 enrichment state…', 'resolving authoritative enrichment state…')
-          : stateError || !state
-            ? text('四态 read 不可用 · 不从 Claim 数量推断', 'four-state read unavailable · claim counts are not used as status')
-            : `${counts.resolved} resolved · ${counts.conflict} conflict · ${counts.unknown} unknown · ${counts.missing} missing`}</span>
-      </div>
-      <div className="enrichment-board">
-        <button className="enrichment-core" onClick={() => setFocusedDimension(null)}>
-          <small>CANONICAL</small>
-          <strong>{focused ? focused.label : cveId}</strong>
-          <span>{focused ? enrichmentStatusLabel(focused.status, text) : state ? `WORLD REV ${state.world_revision}` : text(`${claims.length} 条可见 Claims`, `${claims.length} visible claims`)}</span>
-        </button>
-        <div className="enrichment-grid">
-          {dimensions.map((item, index) => (
-            <motion.button
-              key={item.key}
-              className={`enrichment-dimension status-${item.status} ${focusedDimension === item.key ? 'selected' : ''} ${focused && focusedDimension !== item.key ? 'dimmed' : ''}`}
-              onClick={() => setFocusedDimension((current) => current === item.key ? null : item.key)}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: focused && focusedDimension !== item.key ? .34 : 1, y: 0 }}
-              transition={{ delay: index * .018 }}
-            >
-              <span>{String(index + 1).padStart(2, '0')}</span>
-              <strong>{item.label}</strong>
-              <small>{enrichmentStatusLabel(item.status, text)}</small>
-            </motion.button>
-          ))}
+    <section className="coverage-panel" aria-label={text(`${cveId} 的证据覆盖`, `Evidence coverage for ${cveId}`)}>
+      <header className="coverage-heading">
+        <div>
+          <h2>{text('哪些信息已经有证据支持', 'What the evidence covers')}</h2>
+          <p>
+            {stateLoading
+              ? text('正在读取证据覆盖…', 'Loading evidence coverage…')
+              : stateError
+                ? text('维度状态暂时不可读，请重试。', 'Dimension states could not be loaded. Please retry.')
+                : !state
+                  ? text('尚未记录维度状态。', 'No dimension state is recorded.')
+                  : text(
+                      `${counts.resolved} 个维度已有证据，${counts.conflict} 个存在冲突，${counts.unknown} 个查询后仍未知，${counts.missing} 个待补充。`,
+                      `${counts.resolved} supported, ${counts.conflict} conflicting, ${counts.unknown} queried but unknown, ${counts.missing} missing.`,
+                    )}
+          </p>
         </div>
-        <AnimatePresence>
-          {focused && (
-            <motion.aside
-              className="enrichment-dimension-lens"
-              initial={{ opacity: 0, x: 18 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: 12 }}
-            >
-              <small>{focused.key.toUpperCase()} / ENRICHMENT DIMENSION</small>
-              <strong>{focused.label}</strong>
-              <span>{enrichmentStatusLabel(focused.status, text)} · {focused.authoritativeState ? `REV ${focused.authoritativeState.world_revision}` : 'STATE UNAVAILABLE'}</span>
-              <div>
-                {focused.matchedClaims.slice(0, 4).map((claim) => (
-                  <p key={claim.claim_id}><b>{humanize(claim.predicate)}</b>{formatValue(claim.value)}</p>
-                ))}
-                {focused.matchedClaims.length === 0 && <p><b>{enrichmentStatusLabel(focused.status, text)}</b>{enrichmentStatusExplanation(focused.status, text)}</p>}
-                {focused.authoritativeState?.conflict_refs.length ? <p><b>CONFLICT REFS</b>{focused.authoritativeState.conflict_refs.join(' · ')}</p> : null}
-                {focused.authoritativeState?.attempted_operator_refs.length ? <p><b>ATTEMPTED OPERATORS</b>{focused.authoritativeState.attempted_operator_refs.join(' · ')}</p> : null}
-                {focused.authoritativeState?.blocked_attempt_refs.length ? <p><b>BLOCKED ATTEMPTS</b>{focused.authoritativeState.blocked_attempt_refs.join(' · ')}</p> : null}
-              </div>
-              <em>{text('再次点击该维度以退出聚焦', 'CLICK DIMENSION AGAIN TO RELEASE FOCUS')}</em>
-            </motion.aside>
-          )}
-        </AnimatePresence>
+      </header>
+      <div className="coverage-grid">
+        {dimensions.map((item) => (
+          <button
+            key={item.key}
+            className={`coverage-dimension status-${item.status} ${focusedDimension === item.key ? 'is-selected' : ''}`}
+            aria-expanded={focusedDimension === item.key}
+            aria-controls="coverage-detail"
+            onClick={() => setFocusedDimension((current) => (current === item.key ? null : item.key))}
+          >
+            <span className="coverage-status-dot" />
+            <div>
+              <strong>{text(item.zh, item.label)}</strong>
+              <small>{enrichmentStatusLabel(item.status, text)}</small>
+            </div>
+            <ChevronDown size={14} />
+          </button>
+        ))}
       </div>
+      {focused && (
+        <section id="coverage-detail" className="coverage-detail">
+          <header>
+            <h3>{text(focused.zh, focused.label)}</h3>
+            <Button variant="ghost" size="sm" onClick={() => setFocusedDimension(null)}>
+              {text('收起', 'Close')}
+            </Button>
+          </header>
+          {focused.matchedClaims.map((claim) => (
+            <article key={claim.claim_id}>
+              <small>{evidenceFieldLabel(claim.predicate, text)}</small>
+              <p>{formatValue(claim.value)}</p>
+              <EvidenceCapsules evidence={claim.evidence} onEvidence={onEvidence} />
+            </article>
+          ))}
+          {focused.matchedRelations.map((relation) => (
+            <article key={relation.relation_id}>
+              <small>{evidenceFieldLabel(relation.relation_type, text)}</small>
+              <p>{String(relation.target.properties.title ?? relation.target.properties.name ?? relation.target.canonical_key)}</p>
+              <EvidenceCapsules evidence={relation.evidence} onEvidence={onEvidence} />
+            </article>
+          ))}
+          {focused.matchedClaims.length === 0 && focused.matchedRelations.length === 0 && (
+            <p>{enrichmentStatusExplanation(focused.status, text)}</p>
+          )}
+          {focused.authoritativeState && (
+            <details>
+              <summary>{text('处理详情', 'Processing details')}</summary>
+              <p>
+                {text('世界修订', 'World revision')} {focused.authoritativeState.world_revision}
+              </p>
+              {focused.authoritativeState.attempted_operator_refs.length > 0 && (
+                <p>{focused.authoritativeState.attempted_operator_refs.join(' · ')}</p>
+              )}
+              {focused.authoritativeState.blocked_attempt_refs.length > 0 && (
+                <p>
+                  {text('受阻尝试', 'Blocked attempts')} · {focused.authoritativeState.blocked_attempt_refs.length}
+                </p>
+              )}
+            </details>
+          )}
+        </section>
+      )}
     </section>
   )
 }
 
-
 function enrichmentStatusLabel(status: EnrichmentVisualStatus, text: (zh: string, en: string) => string) {
-  if (status === 'resolved') return text('已解析', 'RESOLVED')
+  if (status === 'resolved') return text('已有证据', 'Supported')
   if (status === 'conflict') return text('冲突', 'CONFLICT')
-  if (status === 'unknown') return text('明确未知', 'EXPLICIT UNKNOWN')
-  if (status === 'missing') return text('缺失', 'MISSING')
-  return text('状态不可用', 'STATE UNAVAILABLE')
+  if (status === 'unknown') return text('已查询，仍未知', 'Queried; still unknown')
+  if (status === 'missing') return text('缺少证据', 'Evidence missing')
+  return text('尚无记录', 'Not recorded')
 }
 
 function enrichmentStatusExplanation(status: EnrichmentVisualStatus, text: (zh: string, en: string) => string) {
-  if (status === 'unknown') return text('权威查询或成功 operator 已明确返回未知；这与尚未获取证据不同。', 'An authoritative lookup or successful operator explicitly returned unknown; this differs from missing evidence.')
-  if (status === 'missing') return text('当前 world revision 没有满足该维度 completion predicate 的 canonical fact。', 'No canonical fact satisfies this dimension completion predicate at the current world revision.')
-  if (status === 'conflict') return text('当前 canonical facts 形成互不相容的值或适用性状态，冲突被保留。', 'Current canonical facts contain incompatible values or applicability states; the conflict is preserved.')
-  if (status === 'resolved') return text('当前 world revision 已有满足 completion predicate 的 canonical fact。', 'A canonical fact satisfies the completion predicate at the current world revision.')
-  return text('权威 enrichment state read 当前不可用；页面不从可见 Claim 数量推断状态。', 'The authoritative enrichment-state read is unavailable; the UI does not infer status from visible claim count.')
-}
-
-function humanize(value: string) { return value.replaceAll('_', ' ').replaceAll('-', ' ').toUpperCase() }
-function formatValue(value: unknown): string {
-  if (value == null) return '—'
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value)
-  if (Array.isArray(value)) return value.map(formatValue).join(' · ')
-  try { return JSON.stringify(value) } catch { return String(value) }
+  if (status === 'unknown')
+    return text(
+      '权威查询或成功 operator 已明确返回未知；这与尚未获取证据不同。',
+      'An authoritative lookup or successful operator explicitly returned unknown; this differs from missing evidence.',
+    )
+  if (status === 'missing')
+    return text(
+      '尚未收集到支持这一维度的证据，可以在下方选择补全。',
+      'Supporting evidence has not been collected. Select this dimension below to enrich it.',
+    )
+  if (status === 'conflict')
+    return text(
+      '来源给出了不同的取值或适用性判断，需要进一步核验。',
+      'Sources disagree on values or applicability. Further verification is needed.',
+    )
+  if (status === 'resolved')
+    return text(
+      '已有证据支持这一维度，相关事实可在档案中查看。',
+      'Evidence supports this dimension. Related facts are available in the dossier.',
+    )
+  return text(
+    '尚未读取到该维度的状态，暂时无法判断证据覆盖。',
+    'No state has been read for this dimension, so its evidence coverage is not known.',
+  )
 }

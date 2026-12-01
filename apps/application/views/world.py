@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -20,6 +21,7 @@ class WorldCategoryHealthView(BaseModel):
 
 class WorldSourceHealthView(BaseModel):
     source_id: str
+    source_name: str | None = None
     measurement_category: str
     health: str
     latest_scheduled_status: str | None = None
@@ -111,8 +113,17 @@ class WorldKnowledgeChangeListView(BaseModel):
 
 class WorldIncidentCandidateView(BaseModel):
     candidate_id: str
+    signal_id: str
     incident_type: str
     promotion_state: str
+    headline: str
+    summary: str | None = None
+    source_id: str
+    source_role: str
+    source_name: str | None = None
+    canonical_url: str | None = None
+    published_at: datetime | None = None
+    observed_at: datetime
     signal_count: int = 0
     independent_source_count: int = 0
     anchor_count: int = 0
@@ -125,13 +136,49 @@ class WorldIncidentCandidateView(BaseModel):
 
 class WorldIncidentCandidateListView(BaseModel):
     total: int = 0
+    unfiltered_total: int = 0
     total_signals: int = 0
     multi_source_candidates: int = 0
     anchored_candidates: int = 0
     items: list[WorldIncidentCandidateView] = Field(default_factory=list)
 
 
+class WorldStoryEvidenceView(BaseModel):
+    observation_id: str
+    document_revision_id: str | None = None
+    external_revision: str | None = None
+    chunk_id: str | None = None
+    locator: dict[str, object] = Field(default_factory=dict)
+
+
+class WorldStoryView(BaseModel):
+    story_id: str
+    category: str
+    kind: str
+    happened_at: datetime
+    observed_at: datetime
+    published_at: datetime | None = None
+    published_date: str | None = None
+    time_basis: str = "observed"
+    headline: str
+    excerpt: str | None = None
+    excerpt_origin: str | None = None
+    facts: dict[str, object] = Field(default_factory=dict)
+    evidence: WorldStoryEvidenceView | None = None
+    source_id: str | None = None
+    source_name: str | None = None
+    object_id: str | None = None
+    incident_id: str | None = None
+    external_ref: str | None = None
+
+
+class WorldStoryListView(BaseModel):
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    items: list[WorldStoryView] = Field(default_factory=list)
+
+
 class HotBugView(BaseModel):
+    source_name: str | None = None
     source_id: str
     external_object_id: str
     external_revision: str | None = None
@@ -154,4 +201,42 @@ class HotBugView(BaseModel):
 
 
 class HotBugListView(BaseModel):
+    resident_total: int = 0
+    offset: int = 0
     items: list[HotBugView] = Field(default_factory=list)
+
+
+class HotBugSearchView(BaseModel):
+    query: str
+    items: list[HotBugView] = Field(default_factory=list)
+
+
+class WorldAffectedObjectView(BaseModel):
+    object_id: str
+    label: str
+    object_type: str | None = None
+
+
+class WorldProcessingView(BaseModel):
+    run_id: str
+    processor_name: str
+    status: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    source_name: str | None = None
+    external_object_id: str | None = None
+    committed_at: datetime | None = None
+    revision: int | None = None
+    affected_objects: list[WorldAffectedObjectView] = Field(default_factory=list)
+    commit_count: int = 0
+    change_count: int = 0
+    object_count: int = 0
+    claim_count: int = 0
+    relation_count: int = 0
+    commit_status: Literal["committed", "no_commit", "pending"] = "pending"
+    results_complete: bool = False
+
+
+class WorldFormationView(BaseModel):
+    generated_at: datetime
+    processing: list[WorldProcessingView] = Field(default_factory=list)

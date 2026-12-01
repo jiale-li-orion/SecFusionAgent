@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 class RetrievalDisposition(StrEnum):
     EXECUTED = "executed"
     REUSED = "reused"
+    FAILED = "failed"
 
 
 class RetrievalRequestCoordinate(BaseModel):
@@ -52,6 +53,18 @@ class RetrievalRequestCoordinate(BaseModel):
             source_ids=sorted(set(source_ids or [])),
         )
 
+    @classmethod
+    def compact_name(
+        cls, *, query: str, knowledge_revision: int, limit: int,
+    ) -> RetrievalRequestCoordinate:
+        return cls(
+            operator="compact_name",
+            operator_revision="ascii-name-whitespace-fold-v1",
+            query_digest=sha256(query.strip().casefold().encode()).hexdigest(),
+            knowledge_revision=knowledge_revision,
+            limit=limit,
+        )
+
 
 class RetrievalInvocation(BaseModel):
     invocation_id: str
@@ -62,6 +75,7 @@ class RetrievalInvocation(BaseModel):
     result_refs: list[str] = Field(default_factory=list)
     disposition: RetrievalDisposition
     reuse_of_invocation_id: str | None = None
+    failure_class: str | None = None
     started_at: datetime
     finished_at: datetime
 

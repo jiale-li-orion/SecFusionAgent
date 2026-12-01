@@ -1,7 +1,7 @@
 {
-  "benchmark_run_id": "651b4167-a2a2-4af3-a74a-0630d5ac1916",
-  "deployment_revision_id": "deployment:0e16e1b574d5b6383434e7fc80f64cc4",
-  "suite_ref": "m1-monitoring-current@21",
+  "benchmark_run_id": "5a1f53e7-87ca-466b-bef8-3f7140f36b66",
+  "deployment_revision_id": "deployment:2713f58f83915b2d0d0a9621ed4b7ac7",
+  "suite_ref": "m1-monitoring-current@23",
   "window_start": "2026-10-01T10:00:00+00:00",
   "window_end": "2026-10-01T14:02:00+00:00",
   "source_category_count": 8,

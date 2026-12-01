@@ -10,6 +10,7 @@ import httpx
 from pydantic import JsonValue
 from selectolax.parser import HTMLParser, Node
 
+from packages.sources.adapters.html_article_metadata import extract_article_metadata
 from packages.sources.contracts import (
     AcquisitionTrigger,
     DiscoveredRef,
@@ -54,7 +55,7 @@ class HTMLIndexAdapter:
         max_items = _positive_int(source.discovery_method.get("max_items"), default=50)
         allowed_hosts = _allowed_hosts(source, index_url)
 
-        response = await self._get(index_url)
+        response = await self._get(index_url, allowed_hosts)
         tree = HTMLParser(response.text)
         containers: list[Node]
         if item_selector:
@@ -137,7 +138,7 @@ class HTMLIndexAdapter:
         allowed_hosts = _allowed_hosts(source, _required_setting(source, "index_url"))
         if not _is_allowed_url(ref.canonical_url, allowed_hosts):
             raise ValueError("HTML source URL is outside configured allowed_hosts")
-        response = await self._get(ref.canonical_url)
+        response = await self._get(ref.canonical_url, allowed_hosts)
         content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         allowed_media_types = _allowed_media_types(source)
         effective_media_type = content_type or "text/html"
@@ -156,6 +157,20 @@ class HTMLIndexAdapter:
                 updated_at = None
         revision = etag or last_modified or ref.external_revision
         metadata: dict[str, JsonValue] = dict(ref.locator)
+        published_at = ref.published_at
+        if effective_media_type in {"text/html", "application/xhtml+xml"}:
+            article = extract_article_metadata(response.content, page_url=str(response.url))
+            if metadata.get("title"):
+                metadata["discovery_title"] = metadata["title"]
+            if article.title:
+                metadata["title"] = article.title
+            elif metadata.get("title"):
+                metadata["title_origin"] = "discovery:title"
+            metadata.update(article.metadata)
+            if "published_at_origin" in article.metadata:
+                published_at = article.published_at
+        if published_at is not None and "published_at_origin" not in metadata:
+            metadata["published_at_origin"] = "discovery:published_at"
         if etag:
             metadata["etag"] = etag
         if last_modified:
@@ -169,7 +184,7 @@ class HTMLIndexAdapter:
             body=response.content,
             media_type=effective_media_type,
             canonical_url=str(response.url),
-            published_at=ref.published_at,
+            published_at=published_at,
             updated_at=updated_at or ref.updated_at,
             external_revision=revision,
             request_metadata=metadata,
@@ -202,20 +217,34 @@ class HTMLIndexAdapter:
             )
         ]
 
-    async def _get(self, url: str) -> httpx.Response:
-        try:
-            response = await self._client.get(
-                url,
-                follow_redirects=True,
-                headers={
-                    "User-Agent": self.USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-                },
-            )
-        except httpx.HTTPError as exc:
-            raise SourceFetchFailed(
-                f"HTML source request failed: {exc.__class__.__name__}"
-            ) from exc
+    async def _get(self, url: str, allowed_hosts: set[str]) -> httpx.Response:
+        # Validate each redirect before the next request, rather than checking only the
+        # final URL after httpx has already followed an untrusted Location header.
+        for _ in range(5):
+            if not _is_allowed_url(url, allowed_hosts):
+                raise SourceAccessBlocked("HTML source redirect left configured allowed_hosts")
+            try:
+                response = await self._client.get(
+                    url,
+                    follow_redirects=False,
+                    headers={
+                        "User-Agent": self.USER_AGENT,
+                        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                    },
+                )
+            except httpx.HTTPError as exc:
+                raise SourceFetchFailed(
+                    f"HTML source request failed: {exc.__class__.__name__}"
+                ) from exc
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if not location:
+                    raise SourceFetchFailed("HTML source redirect has no Location")
+                url = urljoin(str(response.url), location)
+                continue
+            break
+        else:
+            raise SourceFetchFailed("HTML source exceeded redirect limit")
         if response.status_code == 429:
             raise SourceRateLimited("HTML source rate limit reached")
         if response.status_code in {401, 403}:
@@ -302,7 +331,14 @@ def _allowed_hosts(source: SourceDefinition, index_url: str) -> set[str]:
 def _is_allowed_url(url: str, allowed_hosts: set[str]) -> bool:
     parsed = urlparse(url)
     host = parsed.hostname
-    return parsed.scheme in {"http", "https"} and host is not None and host.lower() in allowed_hosts
+    return (
+        parsed.scheme == "https"
+        and parsed.port in {None, 443}
+        and parsed.username is None
+        and parsed.password is None
+        and host is not None
+        and host.lower() in allowed_hosts
+    )
 
 
 def _title_for(container: Node, link: Node, title_selector: str | None) -> str:

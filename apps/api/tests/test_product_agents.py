@@ -9,9 +9,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from apps.api.dependencies import database_session
 from apps.api.main import create_app
+from apps.api.tests.account_fixtures import account_headers, seed_test_accounts
 from apps.runtime_models import register_runtime_models
 from packages.investigation.skills.storage import SkillVersionModel
-from packages.investigation.storage.models import ExperienceModel, ExperienceVersionModel
+from packages.investigation.storage.models import (
+    ExperienceModel,
+    ExperienceSupportModel,
+    ExperienceVersionModel,
+    InvestigationCaseModel,
+    InvestigationTrajectoryModel,
+    PerceptionEventModel,
+)
 from packages.runtime.model.storage import ModelAttemptModel, ModelRequestModel
 from packages.runtime.storage.models import BudgetAccountModel
 from packages.shared.db import Base
@@ -42,7 +50,13 @@ async def _database():
             task_kind="verify_version_fix",
             effect_ceiling="read_only",
             policy_revision="policy-v1",
-            contract_json={"test": True},
+            contract_json={
+                "desired_state": {
+                    "question": "Verify the fix for CVE-2026-1234",
+                    "cve_id": "CVE-2026-1234",
+                },
+                "target_resources": ["cve:CVE-2026-1234"],
+            },
             content_hash="a" * 64,
             created_at=NOW,
         )
@@ -56,7 +70,16 @@ async def _database():
             role_ref="InvestigationRole@1",
             case_ref="case:test",
             knowledge_revision=None,
-            manifest_json={},
+            manifest_json={
+                "context_id": "context-1",
+                "context_revision": 1,
+                "task_contract_ref": "contract-1@1",
+                "role_ref": "InvestigationRole@1",
+                "case_ref": "case:test",
+                "policy_context_ref": "policy-context:policy-v1",
+                "capability_envelope_ref": "capability:fixture",
+                "budget_ref": "budget:task-run-1",
+            },
             content_hash="b" * 64,
             created_at=NOW,
         )
@@ -83,6 +106,26 @@ async def _database():
             finished_at=None,
         )
         session.add(run)
+        session.add(
+            PerceptionEventModel(
+                perception_event_id="perception-1",
+                case_id="case:test",
+                task_run_id=run.run_id,
+                request_id="inspect:1",
+                need_id=None,
+                request_json={"operation": "inspect", "target": {"object_id": "object-1"}},
+                plan_json={"steps": [{"operator": "structured"}, {"operator": "document"}]},
+                percept_ref="percept:inspect:1",
+                evidence_refs=["evidence-1"],
+                observation_refs=[],
+                cost={},
+                world_revision=1,
+                status="completed",
+                failure_class=None,
+                started_at=NOW,
+                finished_at=NOW,
+            )
+        )
         session.add(
             BudgetAccountModel(
                 account_id="budget:task-run-1",
@@ -157,10 +200,18 @@ async def _database():
                     failure_detail=None,
                     response_schema_digest="f" * 64,
                     response_artifact_ref="artifact:model-response",
-                    usage_json={},
+                    usage_json={
+                        "input_tokens": 24,
+                        "output_tokens": 6,
+                        "total_tokens": 30,
+                        "measurement_source": "provider_exact",
+                    },
                     cost_json={},
                     cache_usage_json={},
-                    response_metadata_json={},
+                    response_metadata_json={
+                        "budget_settlement": "provider_exact",
+                        "budget_committed_model_tokens": 30,
+                    },
                     latency_ms=180,
                 ),
             ]
@@ -179,12 +230,27 @@ async def _database():
                 emitted_at=NOW,
             )
         )
+        session.add(
+            TaskEventModel(
+                event_id="event-2",
+                task_run_id=run.run_id,
+                parent_run_id=None,
+                seq=2,
+                event_type=TaskEventType.PROGRESS.value,
+                producer="InvestigationRole",
+                base_context_revision=1,
+                payload_ref="evidence-need-resolution-deferred:EvidenceNeedResolutionRejected",
+                idempotency_key="event-key-2",
+                emitted_at=NOW,
+            )
+        )
     return engine, factory
 
 
 @pytest.mark.asyncio
 async def test_product_agent_runtime_exposes_roles_tasks_and_safe_event_summary() -> None:
     engine, factory = await _database()
+    await seed_test_accounts(factory)
     app = create_app()
 
     async def override_session() -> AsyncIterator[AsyncSession]:
@@ -193,7 +259,9 @@ async def test_product_agent_runtime_exposes_roles_tasks_and_safe_event_summary(
 
     app.dependency_overrides[database_session] = override_session
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test", headers=account_headers()
+        ) as client:
             overview = await client.get("/api/v1/agents/runtime")
             detail = await client.get("/api/v1/tasks/task-run-1")
             task_page = await client.get(
@@ -206,7 +274,10 @@ async def test_product_agent_runtime_exposes_roles_tasks_and_safe_event_summary(
         assert role["active_tasks"] == 1
         assert role["status_counts"] == {"running": 1}
         assert body["recent_tasks"][0]["task_kind"] == "verify_version_fix"
-        assert body["recent_tasks"][0]["last_event_type"] == "TaskStarted"
+        assert body["recent_tasks"][0]["goal"] == "Verify the fix for CVE-2026-1234"
+        assert body["recent_tasks"][0]["target_label"] == "CVE-2026-1234"
+        assert body["recent_tasks"][0]["session_id"] is None
+        assert body["recent_tasks"][0]["last_event_type"] == "Progress"
         assert overview.json()["recent_capabilities"] == []
         assert body["model_runtime"]["request_count"] == 1
         assert body["model_runtime"]["attempt_count"] == 2
@@ -224,12 +295,20 @@ async def test_product_agent_runtime_exposes_roles_tasks_and_safe_event_summary(
         assert detail.status_code == 200, detail.text
         detail_body = detail.json()
         assert detail_body["events"][0]["event_type"] == "TaskStarted"
+        assert detail_body["events"][1]["detail_code"] == "evidence_need_resolution_deferred"
         assert detail_body["budget"]["limits"] == {
             "agent_turns": 8.0,
             "tool_calls": 12.0,
             "wall_seconds": 300.0,
         }
         assert detail_body["budget"]["remaining"]["agent_turns"] == 8.0
+        assert detail_body["model_attempts"][1]["total_tokens"] == 30
+        assert detail_body["model_attempts"][1]["usage_source"] == "provider_exact"
+        assert detail_body["model_attempts"][1]["budget_settlement"] == "provider_exact"
+        assert detail_body["model_attempts"][1]["budget_committed_model_tokens"] == 30
+        assert detail_body["perceptions"][0]["operation"] == "inspect"
+        assert detail_body["perceptions"][0]["operators"] == ["structured", "document"]
+        assert detail_body["perceptions"][0]["evidence_refs"] == ["evidence-1"]
         assert "payload_ref" not in detail.text
         assert "idempotency_key" not in detail.text
     finally:
@@ -239,6 +318,7 @@ async def test_product_agent_runtime_exposes_roles_tasks_and_safe_event_summary(
 @pytest.mark.asyncio
 async def test_product_agent_task_detail_exposes_durable_delegation_neighbors() -> None:
     engine, factory = await _database()
+    await seed_test_accounts(factory)
     async with factory() as session, session.begin():
         session.add(
             TaskRunModel(
@@ -272,9 +352,25 @@ async def test_product_agent_task_detail_exposes_durable_delegation_neighbors() 
 
     app.dependency_overrides[database_session] = override_session
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test", headers=account_headers()
+        ) as client:
             root = await client.get("/api/v1/tasks/task-run-1")
             child = await client.get("/api/v1/tasks/task-run-child")
+            first_page = await client.get("/api/v1/tasks", params={"limit": 1})
+            second_page = await client.get(
+                "/api/v1/tasks",
+                params={"limit": 1, "cursor": first_page.json()["next_cursor"]},
+            )
+            invalid_cursor = await client.get("/api/v1/tasks", params={"cursor": "bad"})
+
+        assert first_page.status_code == 200, first_page.text
+        assert first_page.json()["has_more"] is True
+        assert [item["run_id"] for item in first_page.json()["items"]] == ["task-run-child"]
+        assert second_page.status_code == 200, second_page.text
+        assert [item["run_id"] for item in second_page.json()["items"]] == ["task-run-1"]
+        assert second_page.json()["has_more"] is False
+        assert invalid_cursor.status_code == 422
 
         assert root.status_code == 200, root.text
         root_body = root.json()
@@ -360,6 +456,71 @@ async def test_product_agent_learning_exposes_collection_and_exact_detail_reads(
                 created_at=NOW,
                 activated_at=NOW,
                 deprecated_at=None,
+            )
+        )
+
+    # Public learning requires a genuine system-owned support trajectory;
+    # a bare experience registry row has no publication authority.
+    async with factory() as session, session.begin():
+        session.add(
+            InvestigationCaseModel(
+                case_id="learning-system-case",
+                task_signature="verify_version_fix",
+                target_object_ids=[],
+                goal="platform validation",
+                status="resolved",
+                current_revision=0,
+                created_at=NOW,
+            )
+        )
+        contract = await session.get(TaskContractVersionModel, "contract-version-1")
+        contract_values = {
+            column.name: getattr(contract, column.name) for column in contract.__table__.columns
+        }
+        session.add(
+            TaskContractVersionModel(
+                **{
+                    **contract_values,
+                    "task_contract_version_id": "learning-contract-version",
+                    "task_contract_id": "learning-contract",
+                    "principal": "system:learning",
+                    "on_behalf_of": None,
+                }
+            )
+        )
+        run = await session.get(TaskRunModel, "task-run-1")
+        run_values = {column.name: getattr(run, column.name) for column in run.__table__.columns}
+        session.add(
+            TaskRunModel(
+                **{
+                    **run_values,
+                    "run_id": "learning-system-run",
+                    "task_contract_version_id": "learning-contract-version",
+                    "task_contract_id": "learning-contract",
+                    "case_id": "learning-system-case",
+                    "status": "completed",
+                }
+            )
+        )
+        session.add(
+            InvestigationTrajectoryModel(
+                trajectory_id="learning-system-trajectory",
+                case_id="learning-system-case",
+                status="completed",
+                outcome="success",
+                started_at=NOW,
+                finished_at=NOW,
+            )
+        )
+        session.add(
+            ExperienceSupportModel(
+                support_id="learning-system-support",
+                experience_version_id="experience-version-1",
+                trajectory_id="learning-system-trajectory",
+                outcome="success",
+                evaluation={},
+                evaluator="system:learning",
+                created_at=NOW,
             )
         )
 

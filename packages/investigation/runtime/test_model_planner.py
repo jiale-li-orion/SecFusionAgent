@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -27,6 +28,7 @@ from packages.investigation.runtime.contracts import (
 from packages.investigation.runtime.planner import (
     ModelInvestigationPlanner,
     PlannerCapabilityContext,
+    _task_target_types,
     _visible_object_ref_aliases,
 )
 from packages.investigation.runtime.role import InvestigationRoleRuntime
@@ -41,6 +43,7 @@ from packages.investigation.state.contracts import (
     StatePatchOperation,
 )
 from packages.investigation.state.service import InvestigationStateService
+from packages.runtime.budget import BudgetGovernor, BudgetLimits
 from packages.shared.db import Base
 from packages.shared.model_provider import StructuredModelRequest
 from packages.sources.storage.models import SourceModel
@@ -91,6 +94,28 @@ def test_visible_object_ref_aliases_resolve_nested_relation_target_canonical_key
     assert aliases["version-object-id"] == "object:version-object-id"
 
 
+def test_planner_type_gate_uses_bound_target_not_related_vulnerability() -> None:
+    fragments = [
+        MaterializedFragment.build(
+            kind="knowledge_object",
+            source_ref=object_id,
+            source_revision="1",
+            trust_class=FragmentTrustClass.EVIDENCE_REFERENCE,
+            cache_class=FragmentCacheClass.STATE_DYNAMIC,
+            content={"object_id": object_id, "object_type": object_type},
+        )
+        for object_id, object_type in (
+            ("paper-1", "ResearchWork"),
+            ("cve-1", "Vulnerability"),
+        )
+    ]
+    assert _task_target_types(fragments, ["paper-1"]) == ["ResearchWork"]
+    assert _task_target_types(fragments, ["cve-1"]) == ["Vulnerability"]
+    assert _task_target_types(fragments, ["paper-1", "cve-1"]) == [
+        "ResearchWork", "Vulnerability"
+    ]
+
+
 class _CapabilityContext:
     async def resolve(self, *, task_run_id, frame):
         del task_run_id, frame
@@ -122,10 +147,14 @@ class _RoleModelProvider:
     name = "planner-role-test"
     version = "v1"
 
-    def __init__(self, *, object_id: str, evidence_id: str, need_id: str) -> None:
+    def __init__(
+        self, *, object_id: str, evidence_id: str, need_id: str,
+        reject_first_patch: bool = False,
+    ) -> None:
         self._object_id = object_id
         self._evidence_id = evidence_id
         self._need_id = need_id
+        self._reject_first_patch = reject_first_patch
         self.requests: list[StructuredModelRequest] = []
 
     async def generate_structured(self, request, response_model):
@@ -152,6 +181,15 @@ class _RoleModelProvider:
                     )
                 )
             )
+        if self._reject_first_patch and len(self.requests) == 3:
+            data = str(request.data)
+            assert "state_patch_rejected:" in data
+            assert self._evidence_id in data
+        target_ref = (
+            "relation:invalid-patch-target"
+            if self._reject_first_patch and len(self.requests) == 2
+            else self._object_id
+        )
         return InvestigationPlannerDecision(
             action=StatePatchAction(
                 patch=StatePatch(
@@ -162,7 +200,7 @@ class _RoleModelProvider:
                     operations=[
                         StatePatchOperation(
                             proposition="Primary advisory establishes the fixed release.",
-                            target_ref=self._object_id,
+                            target_ref=target_ref,
                             proposed_state=ProposedState.CONFIRMED,
                             evidence_refs=[self._evidence_id],
                             resolves_need_id=self._need_id,
@@ -224,7 +262,7 @@ async def _database():
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
-async def _seed(factory):
+async def _seed(factory, *, legacy_budget: bool = False):
     state_service = InvestigationStateService(now=lambda: NOW)
     async with factory() as session, session.begin():
         revision = KnowledgeRevisionModel(committed_at=NOW)
@@ -292,6 +330,15 @@ async def _seed(factory):
             run_id=run_id,
             now=NOW,
         )
+        await BudgetGovernor().create_account(
+            session,
+            account_id=manifest.budget_ref,
+            task_run_id=run_id,
+            limits=BudgetLimits(quantities={
+                "agent_turns": Decimal(8),
+                **({} if legacy_budget else {"model_tokens": Decimal(8 * 3 * 32768)}),
+            }),
+        )
         skill = seeded_skills()[0]
         validated = skill.model_copy(
             update={
@@ -306,6 +353,29 @@ async def _seed(factory):
         await SkillStore(now=lambda: NOW).publish(session, validated)
         state = await state_service.get_state(session, case.case_id)
     return run_id, object_id, contract, state, need.need, validated.manifest.ref
+
+
+@pytest.mark.asyncio
+async def test_legacy_investigation_budget_does_not_reserve_missing_model_tokens() -> None:
+    engine, factory = await _database()
+    provider = _ModelProvider()
+    try:
+        run_id, _, contract, state, need, _ = await _seed(factory, legacy_budget=True)
+        planner = ModelInvestigationPlanner(
+            factory, provider,
+            materializer=ContextMaterializer(
+                platform_invariant_revision="platform-v1",
+                platform_invariant={"state_write": "StatePatch gate"},
+            ),
+            stream_name=STREAM,
+        )
+        await planner.next_action(InvestigationFrame(
+            task_run_id=run_id, task_contract=contract, state=state,
+            selected_need=need, iteration=1,
+        ))
+        assert "model_token_reservation" not in provider.requests[0].metadata
+    finally:
+        await engine.dispose()
 
 
 async def _attach_primary_evidence(factory, *, object_id: str) -> str:
@@ -415,6 +485,7 @@ async def test_model_planner_materializes_skill_capability_and_runtime_owned_act
         assert manifest.context_revision == 2
         assert manifest.skill_selection_refs == [skill_ref]
         first_request = provider.requests[0]
+        assert first_request.metadata["model_token_reservation"] == 32768
         assert '"kind":"skill_manifest"' in first_request.system_instruction
         assert '"kind":"skill_procedure"' in first_request.system_instruction
         assert '"kind":"capability_cards"' in first_request.system_instruction
@@ -450,7 +521,10 @@ async def test_model_planner_materializes_skill_capability_and_runtime_owned_act
 
 
 @pytest.mark.asyncio
-async def test_model_planner_runs_full_investigation_role_loop_through_state_gate() -> None:
+@pytest.mark.parametrize("reject_first_patch", [False, True])
+async def test_model_planner_runs_full_investigation_role_loop_through_state_gate(
+    reject_first_patch: bool,
+) -> None:
     engine, factory = await _database()
     try:
         run_id, object_id, _contract, _state, need, skill_ref = await _seed(factory)
@@ -459,6 +533,7 @@ async def test_model_planner_runs_full_investigation_role_loop_through_state_gat
             object_id=object_id,
             evidence_id=evidence_id,
             need_id=need.need_id,
+            reject_first_patch=reject_first_patch,
         )
         planner = ModelInvestigationPlanner(
             factory,
@@ -483,7 +558,7 @@ async def test_model_planner_runs_full_investigation_role_loop_through_state_gat
         assert outcome.run_status.value == "completed"
         assert outcome.result.resolved_need_ids == [need.need_id]
         assert outcome.result.final_case_revision == 4
-        assert len(provider.requests) == 2
+        assert len(provider.requests) == (3 if reject_first_patch else 2)
 
         async with factory() as session:
             state = await InvestigationStateService(now=lambda: NOW).get_state(
@@ -509,5 +584,44 @@ async def test_model_planner_runs_full_investigation_role_loop_through_state_gat
             "ContextUpdated",
             "TaskCompleted",
         ]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_research_object_planner_excludes_cve_only_delegation() -> None:
+    from packages.investigation.runtime.planner import SourceInvestigationPlannerDecision
+
+    class SourceProvider:
+        name = "source-planner-test"
+        version = "1"
+
+        async def generate_structured(self, request, response_model):
+            assert response_model is SourceInvestigationPlannerDecision
+            assert request.metadata["prompt_revision"] == "investigation-model-v4-source"
+            assert "source_investigation_guidance" in request.system_instruction
+            schema = response_model.model_json_schema()
+            assert "DelegationAction" not in schema["$defs"]
+            return response_model(action=PerceptionAction(request=PerceptionRequest(
+                request_id="source-read", operation=PerceptionOperation.SEARCH,
+                target=PerceptionTarget(query_text="source mechanism"),
+            )))
+
+    engine, factory = await _database()
+    try:
+        run_id, object_id, contract, state, need, _ = await _seed(factory)
+        async with factory() as session, session.begin():
+            obj = await session.get(ObjectModel, object_id)
+            obj.object_type = "ResearchWork"
+        planner = ModelInvestigationPlanner(factory, SourceProvider(),
+            materializer=ContextMaterializer(
+                platform_invariant_revision="source-v1", platform_invariant={"source": "read"},
+            ), stream_name=STREAM)
+        action = await planner.next_action(InvestigationFrame(
+            task_run_id=run_id, task_contract=contract, state=state,
+            selected_need=need, iteration=1,
+        ))
+        assert isinstance(action, PerceptionAction)
+        assert action.request.target.query_text == "source mechanism"
     finally:
         await engine.dispose()

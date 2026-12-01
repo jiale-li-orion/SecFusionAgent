@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +11,8 @@ class Settings(BaseSettings):
 
     environment: str = "dev"
     log_level: str = "INFO"
+    auth_allowed_origins: list[str] = Field(default_factory=list)
+    auth_session_ttl_seconds: int = Field(default=7 * 24 * 60 * 60, ge=60, le=30 * 24 * 60 * 60)
 
     database_url: str = "postgresql+asyncpg://secfusion:secfusion@localhost:5432/secfusion"
     redis_broker_url: str = "redis://localhost:6379/0"
@@ -24,6 +27,23 @@ class Settings(BaseSettings):
     runtime_policy_path: Path = Path("config/runtime-policy.json")
     collection_run_timeout_seconds: int = 15 * 60
     scheduler_tick_seconds: int = 5
+    # Gates unattended model stages only; interactive model configuration stays intact.
+    background_llm_enabled: bool = True
+    editorial_enabled: bool = False
+    editorial_interval_hours: int = Field(default=6, ge=1, le=24)
+    editorial_lookback_days: int = Field(default=14, ge=1, le=30)
+    editorial_max_documents: int = Field(default=4, ge=1, le=4)
+    upstream_http_proxy: str | None = None
+    source_proxy_ids: list[str] = Field(
+        default_factory=lambda: [
+            "cve-program-cvelist-v5",
+            "mitre-atlas",
+            "meta-ai-safety",
+            "github-target-repos",
+            "bleepingcomputer-news",
+            "slowmist-reports",
+        ]
+    )
 
     artifact_store_backend: Literal["filesystem", "s3"] = "filesystem"
     artifact_root: Path = Path(".local/secfusion-artifacts")
@@ -50,10 +70,12 @@ class Settings(BaseSettings):
     embedding_model_name: str | None = None
     embedding_dimensions: int | None = None
     model_max_tokens: int | None = None
+    model_token_reservation_per_attempt: int = Field(default=32768, ge=1)
     model_temperature: float | None = 0.0
     model_reasoning_effort: Literal["low", "high", "max"] | None = None
+    model_response_format: Literal["auto", "json_schema", "json_object"] = "auto"
     model_timeout_seconds: float = 60.0
-    model_max_attempts: int = 3
+    model_max_attempts: int = Field(default=3, ge=1)
     model_retry_base_seconds: float = 0.5
     model_retry_max_seconds: float = 4.0
 

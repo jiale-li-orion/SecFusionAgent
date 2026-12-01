@@ -9,10 +9,12 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.application.errors import ResourceNotFoundError
+from apps.application.queries.ownership import investigation_owner, public_system_case
 from apps.application.question_sessions import QuestionSessionStore
 from apps.application.views.investigations import (
     DecisionCitationView,
     DecisionConclusionView,
+    DecisionReportParagraphView,
     DecisionView,
     EvidenceNeedSummaryView,
     InvestigationActivitySummaryView,
@@ -51,7 +53,19 @@ class InvestigationQueries:
                 "investigation not found",
                 context={"case_id": case_id},
             )
+        await self.require_access(session, case_id, principal=principal)
         return await self._view(session, case, principal=principal)
+
+    async def require_access(
+        self, session: AsyncSession, case_id: str, *, principal: str | None = None
+    ) -> None:
+        if principal is None:
+            return
+        owner, public = (
+            await session.execute(select(investigation_owner(case_id), public_system_case(case_id)))
+        ).one()
+        if owner != principal and not public:
+            raise ResourceNotFoundError("investigation not found", context={"case_id": case_id})
 
     async def list(
         self,
@@ -60,10 +74,28 @@ class InvestigationQueries:
         limit: int = 50,
         cursor: str | None = None,
         status: str | None = None,
+        product_only: bool = False,
         principal: str | None = None,
     ) -> InvestigationPage:
         bounded_limit = min(max(limit, 1), 100)
         stmt = select(InvestigationCaseModel)
+        if principal is not None:
+            stmt = stmt.where(investigation_owner(InvestigationCaseModel.case_id) == principal)
+        if product_only:
+            product_run = (
+                select(TaskRunModel.run_id)
+                .join(
+                    TaskContractVersionModel,
+                    TaskContractVersionModel.task_contract_version_id
+                    == TaskRunModel.task_contract_version_id,
+                )
+                .where(
+                    TaskRunModel.case_id == InvestigationCaseModel.case_id,
+                    TaskContractVersionModel.principal.startswith("user:"),
+                )
+                .exists()
+            )
+            stmt = stmt.where(product_run)
         if status:
             stmt = stmt.where(InvestigationCaseModel.status == status)
         if cursor:
@@ -131,6 +163,23 @@ class InvestigationQueries:
                 execution_profile = (
                     str(execution.envelope_json.get("execution_profile") or "") or None
                 )
+            if run.role_id == "DecisionRole":
+                # The final reasoning step is DIRECT; the Case retains its investigation profile.
+                investigation_execution = await session.scalar(
+                    select(ExecutionRunModel)
+                    .join(TaskRunModel, TaskRunModel.run_id == ExecutionRunModel.task_run_id)
+                    .where(
+                        TaskRunModel.case_id == case.case_id,
+                        TaskRunModel.role_id == "InvestigationRole",
+                    )
+                    .order_by(TaskRunModel.created_at.desc(), TaskRunModel.run_id.desc())
+                    .limit(1)
+                )
+                if investigation_execution is not None:
+                    execution_profile = (
+                        str(investigation_execution.envelope_json.get("execution_profile") or "")
+                        or None
+                    )
             activity = InvestigationActivitySummaryView(
                 phase=_phase_from_task_status(run.status),
                 actor_role=run.role_id,
@@ -151,12 +200,13 @@ class InvestigationQueries:
             )
         return InvestigationView(
             case_id=case.case_id,
+            case_lifecycle=case.status,
             continuation_session_id=continuation_session_id,
             origin_scope=_origin_scope(owner_principal),
             can_cancel=(
                 principal is not None
                 and owner_principal == principal
-                and effective_status in {"active", "waiting"}
+                and case.status in {"created", "active", "waiting"}
             ),
             revision=state.case_revision,
             status=effective_status,
@@ -240,7 +290,17 @@ def decision_view(
         unknowns=list(decision.unknowns),
         assumptions=list(decision.assumptions),
         answer=dict(decision.answer_payload),
+        report_paragraphs=[
+            DecisionReportParagraphView(text=item.text, evidence_refs=list(item.evidence_refs))
+            for item in decision.report_paragraphs
+        ],
         stop_reason=decision.stop_reason,
+        report_layout=decision.report_layout,
+        report_summary=DecisionReportParagraphView.model_validate(
+            decision.report_summary.model_dump()
+        )
+        if decision.report_summary
+        else None,
         created_at=created_at,
     )
 

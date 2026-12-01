@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import tailwindcss from '@tailwindcss/vite'
 import { resolve } from 'node:path'
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   base: process.env.PRODUCT_BASE ?? '/product/',
   build: {
     manifest: true,
@@ -16,10 +17,6 @@ export default defineConfig({
             || id.includes('/node_modules/react-dom/')
             || id.includes('/node_modules/scheduler/')
           ) return 'react-core'
-          if (
-            id.includes('/node_modules/three/')
-            || id.includes('/node_modules/@react-three/fiber/')
-          ) return 'three-runtime'
           return undefined
         },
       },
@@ -28,8 +25,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:8000',
-      '/health': 'http://127.0.0.1:8000',
+      '/api': process.env.SECFUSION_API_PROXY ?? 'http://127.0.0.1:8001',
+      '/health': process.env.SECFUSION_API_PROXY ?? 'http://127.0.0.1:8001',
     },
   },
 })

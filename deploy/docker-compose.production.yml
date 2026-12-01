@@ -8,6 +8,8 @@ x-app-build: &app-build
 x-app-env: &app-env
   SECFUSION_ENVIRONMENT: production
   SECFUSION_LOG_LEVEL: ${SECFUSION_LOG_LEVEL:-INFO}
+  SECFUSION_AUTH_ALLOWED_ORIGINS: ${SECFUSION_AUTH_ALLOWED_ORIGINS:-[]}
+  SECFUSION_AUTH_SESSION_TTL_SECONDS: ${SECFUSION_AUTH_SESSION_TTL_SECONDS:-604800}
   SECFUSION_DATABASE_URL: postgresql+asyncpg://secfusion:${SECFUSION_POSTGRES_PASSWORD}@postgres:5432/secfusion
   SECFUSION_REDIS_BROKER_URL: redis://redis-broker:6379/0
   SECFUSION_REDIS_HOT_CACHE_URL: redis://redis-cache:6379/0
@@ -26,10 +28,14 @@ x-app-env: &app-env
   SECFUSION_MODEL_BASE_URL: ${SECFUSION_MODEL_BASE_URL:-}
   SECFUSION_MODEL_API_KEY: ${SECFUSION_MODEL_API_KEY:-}
   SECFUSION_MODEL_NAME: ${SECFUSION_MODEL_NAME:-}
+  SECFUSION_UPSTREAM_HTTP_PROXY: ${SECFUSION_UPSTREAM_HTTP_PROXY:-}
+  SECFUSION_SOURCE_PROXY_IDS: ${SECFUSION_SOURCE_PROXY_IDS:-["cve-program-cvelist-v5","mitre-atlas","meta-ai-safety","github-target-repos","bleepingcomputer-news","slowmist-reports"]}
+  NO_PROXY: ${SECFUSION_NO_PROXY:-localhost,127.0.0.1,postgres,redis-broker,redis-cache,redis-task-bus,api,product-web}
 
 x-app-runtime: &app-runtime
   build: *app-build
-  image: secfusion-app:production
+  image: ${SECFUSION_APP_IMAGE:-secfusion-app:production}
+  restart: unless-stopped
   entrypoint: ["/app/deploy/runtime-entrypoint.sh"]
   environment: *app-env
   volumes:
@@ -50,6 +56,7 @@ services:
       context: ..
       dockerfile: deploy/postgres/Dockerfile
     image: secfusion-postgres:pg16-pgvector
+    restart: unless-stopped
     environment:
       POSTGRES_DB: secfusion
       POSTGRES_USER: secfusion
@@ -64,6 +71,7 @@ services:
 
   redis-broker:
     image: redis:7-alpine
+    restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     healthcheck: &redis-health
       test: ["CMD", "redis-cli", "ping"]
@@ -75,11 +83,13 @@ services:
 
   redis-cache:
     image: redis:7-alpine
+    restart: unless-stopped
     command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lfu"]
     healthcheck: *redis-health
 
   redis-task-bus:
     image: redis:7-alpine
+    restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     healthcheck: *redis-health
     volumes:
@@ -87,7 +97,8 @@ services:
 
   artifact-store-init:
     build: *app-build
-    image: secfusion-app:production
+    image: ${SECFUSION_APP_IMAGE:-secfusion-app:production}
+    restart: "no"
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -100,6 +111,7 @@ services:
 
   migrate:
     <<: *app-runtime
+    restart: "no"
     command: ["alembic", "upgrade", "head"]
     depends_on:
       postgres:
@@ -174,14 +186,13 @@ services:
       dockerfile: deploy/product-web/Dockerfile
       args:
         PRODUCT_BASE: /
-    image: secfusion-product-web:production
+    image: ${SECFUSION_WEB_IMAGE:-secfusion-product-web:production}
+    restart: unless-stopped
     depends_on:
       api:
         condition: service_healthy
-    volumes:
-      - "${SECFUSION_DEMO_HTPASSWD_PATH:?set SECFUSION_DEMO_HTPASSWD_PATH to a readable htpasswd file}:/etc/nginx/auth/.htpasswd:ro"
     ports:
-      - "${SECFUSION_HTTP_PORT:-80}:80"
+      - "${SECFUSION_HTTP_BIND_ADDRESS:-127.0.0.1}:${SECFUSION_HTTP_PORT:-80}:80"
 
 volumes:
   secfusion-artifacts:

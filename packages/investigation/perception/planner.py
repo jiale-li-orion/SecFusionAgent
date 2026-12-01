@@ -10,7 +10,8 @@ from packages.investigation.perception.contracts import (
 
 
 class PerceptionPlanner:
-    PLANNER_REVISION = "perception-planner-v1"
+    PLANNER_REVISION = "perception-planner-v3"
+    DOCUMENT_PAGE_SIZE = 8
 
     def plan(self, request: PerceptionRequest) -> PhysicalPerceptionPlan:
         target = request.target
@@ -47,6 +48,22 @@ class PerceptionPlanner:
                         expected_output_type="projection",
                     )
                 )
+                steps.append(
+                    PhysicalPerceptionStep(
+                        step_id="document:0",
+                        operator=PhysicalOperator.DOCUMENT,
+                        input={
+                            "subject_id": target.object_id,
+                            "limit": max(1, min(
+                                request.evidence_requirement.max_candidates,
+                                self.DOCUMENT_PAGE_SIZE,
+                            )),
+                            "offset": target.document_offset,
+                        },
+                        dependency=None if target.object_id is not None else exact_step_id,
+                        expected_output_type="document_chunk",
+                    )
+                )
 
         if request.operation in {
             PerceptionOperation.EXPAND,
@@ -55,6 +72,7 @@ class PerceptionPlanner:
             graph_payload: dict[str, object] = {
                 "direction": "both" if request.operation is PerceptionOperation.TRACE else "out",
                 "relation_types": target.relation_types,
+                "limit": min(request.evidence_requirement.max_candidates, 20),
             }
             if target.object_id is not None:
                 graph_payload["object_id"] = target.object_id
@@ -66,6 +84,15 @@ class PerceptionPlanner:
                         input=graph_payload,
                         dependency=None if target.object_id is not None else exact_step_id,
                         expected_output_type="relation",
+                    )
+                )
+                steps.append(
+                    PhysicalPerceptionStep(
+                        step_id="graph-evidence:0",
+                        operator=PhysicalOperator.EVIDENCE,
+                        input={"target_kind": "relation"},
+                        dependency="graph:0",
+                        expected_output_type="evidence",
                     )
                 )
 

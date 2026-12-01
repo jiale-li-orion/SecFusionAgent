@@ -5,9 +5,10 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
+from packages.intelligence.knowledge.vocabulary import EnrichmentDimension
 from packages.investigation.perception.contracts import Percept, PerceptionRequest
 from packages.investigation.state.contracts import EvidenceNeed, InvestigationState, StatePatch
-from packages.task_runtime.contracts.models import TaskContract
+from packages.task_runtime.contracts.models import TaskContract, TaskRunStatus
 
 
 class InvestigationActionKind(StrEnum):
@@ -27,7 +28,13 @@ class EnrichmentDelegationRequest(BaseModel):
     delegation_id: str
     target_object_id: str
     cve_id: str
-    required_dimensions: list[str] = Field(min_length=1)
+    required_dimensions: list[EnrichmentDimension] = Field(
+        min_length=1,
+        description=(
+            "Canonical enrichment-v1 dimensions only. First fixed version and fix commit "
+            "questions use fix_remediation; affected version questions use version_applicability."
+        ),
+    )
     reason: str
 
 
@@ -40,6 +47,8 @@ class DelegationResult(BaseModel):
     child_run_id: str
     child_context_ref: str
     child_execution_ref: str
+    child_status: TaskRunStatus | None = None
+    child_stop_reason: str | None = None
 
 
 class InvestigationDelegationPort(Protocol):
@@ -88,6 +97,7 @@ class InvestigationFrame(BaseModel):
     selected_need: EvidenceNeed | None = None
     iteration: int
     last_percept: Percept | None = None
+    recent_percepts: list[Percept] = Field(default_factory=list)
 
 
 class InvestigationPlanner(Protocol):

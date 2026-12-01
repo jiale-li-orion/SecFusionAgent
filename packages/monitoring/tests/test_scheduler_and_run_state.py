@@ -22,9 +22,11 @@ from packages.monitoring.run_service import (
     recover_stale_acquisition_runs,
     start_acquisition_run,
 )
+from packages.monitoring.runtime import _collection_proxy, execute_collection_run
 from packages.monitoring.scheduler.service import schedule_due_sources
 from packages.monitoring.storage.models import AcquisitionRunModel, SourceStateModel
 from packages.monitoring.storage.service import ensure_source_states
+from packages.shared.config import Settings
 from packages.shared.db import Base
 from packages.shared.outbox.service import dispatch_pending_events
 from packages.shared.storage.models import OutboxEventModel
@@ -32,6 +34,56 @@ from packages.sources.errors import SourceAccessBlocked, SourceFetchFailed, Sour
 from packages.sources.registry.loader import load_source_definitions
 from packages.sources.registry.service import sync_source_definitions
 from packages.sources.storage.models import SourceModel
+
+
+def test_collection_proxy_ignores_empty_configured_proxy() -> None:
+    settings = Settings(
+        upstream_http_proxy="",
+        source_proxy_ids=["github-target-repos"],
+    )
+    assert _collection_proxy(settings, "github-target-repos") is None
+    assert _collection_proxy(settings, "nvd-cves-2") is None
+    configured = settings.model_copy(update={"upstream_http_proxy": "http://proxy:7890"})
+    assert _collection_proxy(configured, "github-target-repos") == "http://proxy:7890"
+    assert _collection_proxy(configured, "nvd-cves-2") is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_collection_proxy_finishes_durable_run(tmp_path: Path) -> None:
+    database_url = f"sqlite+aiosqlite:///{tmp_path / 'collection.db'}"
+    engine = create_async_engine(database_url)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    source_id = "github-target-repos"
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        definition = next(
+            item
+            for item in load_source_definitions(Path("config/sources"))
+            if item.source_id == source_id
+        )
+        async with factory() as session, session.begin():
+            await sync_source_definitions(session, [definition])
+            await ensure_source_states(session, [source_id])
+            state = await session.get(SourceStateModel, source_id)
+            assert state is not None
+            state.next_due_at = datetime.now(UTC) - timedelta(seconds=1)
+        async with factory() as session, session.begin():
+            run_ids = await schedule_due_sources(session, source_ids={source_id})
+        assert len(run_ids) == 1
+
+        result = await execute_collection_run(
+            run_ids[0],
+            Settings(database_url=database_url, upstream_http_proxy="invalid-proxy"),
+        )
+
+        async with factory() as session:
+            run = await session.get(AcquisitionRunModel, run_ids[0])
+            assert result == "internal_error"
+            assert run is not None and run.status == "internal_error"
+            assert run.finished_at is not None
+    finally:
+        await engine.dispose()
 
 
 async def _database() -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
@@ -527,8 +579,9 @@ async def test_scheduler_can_select_explicit_due_source_subset() -> None:
         await engine.dispose()
 
 
+@pytest.mark.parametrize("operator_owned", [False, True])
 @pytest.mark.asyncio
-async def test_stale_running_run_is_requeued_with_new_outbox_event() -> None:
+async def test_stale_running_run_is_requeued_with_new_outbox_event(operator_owned: bool) -> None:
     engine, factory = await _database()
     now = datetime(2026, 9, 25, 5, 0, tzinfo=UTC)
     definitions = load_source_definitions(Path("config/sources"))
@@ -544,7 +597,7 @@ async def test_stale_running_run_is_requeued_with_new_outbox_event() -> None:
                     source_id=source.source_id,
                     trigger="scheduled",
                     parent_run_id=None,
-                    query_spec={},
+                    query_spec={"execution_driver": "operator"} if operator_owned else {},
                     status="running",
                     cursor_in={},
                     cursor_out={},
@@ -561,7 +614,7 @@ async def test_stale_running_run_is_requeued_with_new_outbox_event() -> None:
                 timeout_seconds=15 * 60,
                 run_ids={"stale-run"},
             )
-        assert recovered == ["stale-run"]
+        assert recovered == ([] if operator_owned else ["stale-run"])
         async with factory() as session:
             run = await session.get(AcquisitionRunModel, "stale-run")
             events = list(
@@ -569,9 +622,132 @@ async def test_stale_running_run_is_requeued_with_new_outbox_event() -> None:
                     select(OutboxEventModel).where(OutboxEventModel.aggregate_id == "stale-run")
                 )
             )
-            assert run is not None and run.status == "queued"
-            assert run.started_at is None
-            assert len(events) == 1
+            assert run is not None
+            assert run.status == ("running" if operator_owned else "queued")
+            assert (run.started_at is not None) == operator_owned
+            assert len(events) == (0 if operator_owned else 1)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_queued_run_is_redelivered_once_without_duplicate_pending_event() -> None:
+    engine, factory = await _database()
+    now = datetime(2026, 9, 25, 5, 0, tzinfo=UTC)
+    try:
+        async with factory() as session, session.begin():
+            session.add(
+                AcquisitionRunModel(
+                    run_id="stale-queued",
+                    source_id="nvd-cves-2",
+                    trigger="scheduled",
+                    parent_run_id=None,
+                    query_spec={},
+                    status="queued",
+                    cursor_in={},
+                    cursor_out={},
+                    attempt=0,
+                    created_at=now - timedelta(minutes=30),
+                )
+            )
+            session.add(
+                OutboxEventModel(
+                    event_id="first-delivery",
+                    topic="collection.requested",
+                    aggregate_id="stale-queued",
+                    payload={"run_id": "stale-queued"},
+                    status="delivered",
+                    attempts=1,
+                    available_at=now - timedelta(minutes=30),
+                    delivered_at=now - timedelta(minutes=29),
+                )
+            )
+        async with factory() as session, session.begin():
+            recovered = await recover_stale_acquisition_runs(
+                session, now=now, timeout_seconds=15 * 60
+            )
+        assert recovered == ["stale-queued"]
+        async with factory() as session, session.begin():
+            assert (
+                await recover_stale_acquisition_runs(
+                    session, now=now + timedelta(minutes=1), timeout_seconds=15 * 60
+                )
+                == []
+            )
+        async with factory() as session:
+            events = list(
+                await session.scalars(
+                    select(OutboxEventModel).where(OutboxEventModel.aggregate_id == "stale-queued")
+                )
+            )
+        assert len(events) == 2
+        assert sorted(event.status for event in events) == ["delivered", "pending"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_queued_recovery_waits_for_existing_pending_delivery() -> None:
+    engine, factory = await _database()
+    now = datetime(2026, 9, 25, 5, 0, tzinfo=UTC)
+    try:
+        async with factory() as session, session.begin():
+            session.add(
+                AcquisitionRunModel(
+                    run_id="pending-queued",
+                    source_id="nvd-cves-2",
+                    trigger="scheduled",
+                    parent_run_id=None,
+                    query_spec={},
+                    status="queued",
+                    cursor_in={},
+                    cursor_out={},
+                    attempt=0,
+                    created_at=now - timedelta(minutes=30),
+                )
+            )
+            session.add(
+                OutboxEventModel(
+                    event_id="pending-delivery",
+                    topic="collection.requested",
+                    aggregate_id="pending-queued",
+                    payload={"run_id": "pending-queued"},
+                    status="pending",
+                    attempts=0,
+                    available_at=now - timedelta(minutes=30),
+                )
+            )
+            session.add(
+                AcquisitionRunModel(
+                    run_id="recently-redelivered",
+                    source_id="nvd-cves-2",
+                    trigger="scheduled",
+                    parent_run_id=None,
+                    query_spec={},
+                    status="queued",
+                    cursor_in={},
+                    cursor_out={},
+                    attempt=0,
+                    created_at=now - timedelta(minutes=30),
+                )
+            )
+            session.add(
+                OutboxEventModel(
+                    event_id="recent-delivery",
+                    topic="collection.requested",
+                    aggregate_id="recently-redelivered",
+                    payload={"run_id": "recently-redelivered"},
+                    status="delivered",
+                    attempts=1,
+                    available_at=now - timedelta(minutes=2),
+                    delivered_at=now - timedelta(minutes=1),
+                )
+            )
+        async with factory() as session, session.begin():
+            assert (
+                await recover_stale_acquisition_runs(session, now=now, timeout_seconds=15 * 60)
+                == []
+            )
     finally:
         await engine.dispose()
 

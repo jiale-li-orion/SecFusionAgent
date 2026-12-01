@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
@@ -10,6 +13,12 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.application.command_idempotency import (
+    ProductCommandRecordModel,
+    claim_command,
+    command_digest,
+    complete_command,
+)
 from apps.application.commands.start_investigation import (
     ContinueInvestigationCommand,
     ContinueInvestigationUseCase,
@@ -17,12 +26,25 @@ from apps.application.commands.start_investigation import (
     StartInvestigationUseCase,
 )
 from apps.application.errors import (
+    DeadlineExceededError,
+    DecisionValidationError,
     DependencyUnavailableError,
     LifecycleConflictError,
     ResourceNotFoundError,
 )
+from apps.application.queries.decision_sources import decision_citation_sources
 from apps.application.queries.investigations import decision_view
 from apps.application.question_facts import render_claim_fact, render_relation_fact
+from apps.application.question_intent import (
+    QueryIntent,
+    compile_semantic_queries,
+    infer_question_route,
+    is_general_methodology_question,
+    lexical_queries,
+    needs_semantic_query,
+    plan_semantic_query,
+    unbound_target_message,
+)
 from apps.application.question_sessions import QuestionSessionContext, QuestionSessionStore
 from apps.application.views.questions import QuestionResultView
 from apps.task_admission import create_task_contract_service
@@ -33,25 +55,33 @@ from packages.intelligence.knowledge.read import (
     get_vulnerability_by_cve,
 )
 from packages.intelligence.retrieval.contracts import RetrievedCandidate
-from packages.intelligence.retrieval.operators import LexicalRetrievalOperator
-from packages.intelligence.storage.evidence_models import ObservationModel
-from packages.intelligence.storage.knowledge_models import EvidenceLinkModel, KnowledgeRevisionModel
+from packages.intelligence.retrieval.operators import (
+    DocumentRetrievalOperator,
+    LexicalRetrievalOperator,
+)
+from packages.intelligence.storage.knowledge_models import KnowledgeRevisionModel
 from packages.investigation.state.contracts import InvestigationState, InvestigationStateItem
 from packages.investigation.state.service import InvestigationStateService
 from packages.investigation.storage.models import InvestigationCaseModel
 from packages.reasoning.citation import CitationSource
-from packages.reasoning.decision import DecisionDraft, DecisionService
+from packages.reasoning.decision import (
+    ConclusionType,
+    DecisionDraft,
+    DecisionReportParagraph,
+    DecisionService,
+)
 from packages.reasoning.model import ModelDecisionPlanner
 from packages.reasoning.storage import DecisionResultStore
 from packages.runtime.budget import BudgetGovernor, BudgetLimits
 from packages.runtime.execution.service import ExecutionRunService
+from packages.runtime.model.storage import ModelRequestModel
 from packages.runtime.policy.loader import load_runtime_policy
 from packages.runtime.retrieval import (
     RetrievalDisposition,
     RetrievalInvocationService,
     RetrievalRequestCoordinate,
 )
-from packages.shared.model_provider import ModelProvider
+from packages.shared.model_provider import ModelProvider, ModelProviderResponseError
 from packages.task_runtime.admission import TaskAdmissionRequest, TaskIntentParser
 from packages.task_runtime.contracts.execution import ExecutionEnvelope
 from packages.task_runtime.contracts.models import (
@@ -80,14 +110,15 @@ class AskQuestionCommand(BaseModel):
     principal: str
     request_id: str
     trace_id: str | None = None
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
     session_id: str | None = None
     question: str = Field(min_length=1)
     cve_id: str | None = None
     object_id: str | None = None
-    task_kind: TaskKind = TaskKind.LOOKUP
+    task_kind: TaskKind | None = None
     required_source_roles: list[str] = Field(default_factory=list)
     priority: int = Field(default=50, ge=0, le=100)
-    interactive_timeout_seconds: int = Field(default=5, ge=1, le=30)
+    interactive_timeout_seconds: int = Field(default=5, ge=1, le=120)
     retrieval_limit: int = Field(default=8, ge=1, le=20)
     allow_wait: bool = True
     investigation_timeout_seconds: int = Field(default=300, ge=30, le=3600)
@@ -102,8 +133,12 @@ class AskQuestionCommand(BaseModel):
             self.cve_id or self.object_id or self.session_id
         ):
             raise ValueError("lookup question requires cve_id, object_id, or session_id")
-        if self.task_kind not in {TaskKind.LOOKUP, TaskKind.RETRIEVE} and not (
+        if (
+            self.task_kind is not None
+            and self.task_kind not in {TaskKind.LOOKUP, TaskKind.RETRIEVE}
+            and not (
             self.cve_id or self.object_id or self.session_id
+            )
         ):
             raise ValueError("investigation question requires cve_id, object_id, or session_id")
         if self.task_kind is TaskKind.ENRICHMENT:
@@ -120,6 +155,8 @@ class _QuestionContext(BaseModel):
     relation_refs: list[str] = Field(default_factory=list)
     evidence_refs: list[str] = Field(default_factory=list)
     retrieval_invocation_refs: list[str] = Field(default_factory=list)
+    query_intent: QueryIntent | None = None
+    query_intent_model_ref: str | None = None
 
 
 class AskQuestionUseCase:
@@ -129,6 +166,7 @@ class AskQuestionUseCase:
         policy_path: Path,
         task_event_stream_name: str,
         model_provider: ModelProvider | None,
+        query_planner_provider: ModelProvider | None = None,
         retrieval: LexicalRetrievalOperator | None = None,
         budget_governor: BudgetGovernor | None = None,
         execution_service: ExecutionRunService | None = None,
@@ -137,10 +175,13 @@ class AskQuestionUseCase:
         retrieval_invocations: RetrievalInvocationService | None = None,
         investigation_state_service: InvestigationStateService | None = None,
         model_payload_persistence: str | None = None,
+        model_token_reservation_per_attempt: int = 32768,
+        model_max_attempts: int = 3,
     ) -> None:
         self._policy_path = policy_path
         self._stream_name = task_event_stream_name
         self._provider = model_provider
+        self._query_planner_provider = query_planner_provider or model_provider
         self._retrieval = retrieval or LexicalRetrievalOperator()
         self._budget = budget_governor or BudgetGovernor()
         self._execution = execution_service or ExecutionRunService()
@@ -149,17 +190,44 @@ class AskQuestionUseCase:
         self._retrieval_invocations = retrieval_invocations or RetrievalInvocationService()
         self._investigation_state = investigation_state_service or InvestigationStateService()
         self._model_payload_persistence = model_payload_persistence
+        self._model_token_reservation_per_attempt = model_token_reservation_per_attempt
+        self._model_max_attempts = model_max_attempts
 
     async def execute(
         self,
         session: AsyncSession,
         command: AskQuestionCommand,
     ) -> QuestionResultView:
+        record, replay = await claim_command(
+            session,
+            principal=command.principal,
+            operation="ask_question",
+            key=command.idempotency_key,
+            digest=command_digest(command.model_dump(
+                mode="json", exclude={"principal", "request_id", "trace_id", "idempotency_key"}
+            )),
+        )
+        if replay:
+            assert record is not None and record.response_payload is not None
+            return QuestionResultView.model_validate(record.response_payload)
         session_context = await self._sessions.resolve(
             session,
             session_id=command.session_id,
             principal=command.principal,
         )
+        auto_route = command.task_kind is None
+        explicit_target = command.cve_id is not None or command.object_id is not None
+        if command.task_kind is None:
+            task_kind, cve_id = infer_question_route(
+                command.question, cve_id=command.cve_id, object_id=command.object_id,
+                has_session_target=bool(
+                    session_context.latest_turn
+                    and (len(session_context.latest_turn.target_object_ids) == 1
+                         or session_context.latest_turn.investigation_ref)
+                ),
+            )
+            command = command.model_copy(update={"task_kind": task_kind, "cve_id": cve_id})
+        assert command.task_kind is not None
         latest_investigation_turn = await self._sessions.latest_investigation_turn(
             session,
             session_id=command.session_id,
@@ -173,37 +241,18 @@ class AskQuestionUseCase:
         )
         if command.task_kind not in {TaskKind.LOOKUP, TaskKind.RETRIEVE}:
             if active_case_id is not None:
+                if not explicit_target and command.cve_id is not None:
+                    mentioned_target = await get_vulnerability_by_cve(session, command.cve_id)
+                    case_state = await self._investigation_state.get_state(session, active_case_id)
+                    if mentioned_target and mentioned_target.object_id in case_state.targets:
+                        command = command.model_copy(update={"cve_id": None})
                 if command.cve_id is not None or command.object_id is not None:
                     raise LifecycleConflictError(
                         "active investigation follow-up cannot rebind the session target",
                         context={"case_id": active_case_id},
                     )
-                investigation = await self._continue_investigation(
-                    session,
-                    command,
-                    case_id=active_case_id,
-                )
-                turn = await self._sessions.append_turn(
-                    session,
-                    session_id=session_context.session_id,
-                    principal=command.principal,
-                    request_id=command.request_id,
-                    question=command.question,
-                    task_kind=command.task_kind.value,
-                    target_object_ids=investigation.target_object_ids,
-                    knowledge_revision=await _current_knowledge_revision(session),
-                    context_id=None,
-                    decision_ref=None,
-                    investigation_ref=f"case:{investigation.case_id}",
-                )
-                await session.commit()
-                return QuestionResultView(
-                    request_id=command.request_id,
-                    session_id=session_context.session_id,
-                    turn_index=turn.turn_index,
-                    mode="accepted",
-                    execution_profile=investigation.execution_profile or "INVESTIGATE",
-                    investigation=investigation,
+                return await self._accept_active_case_followup(
+                    session, command, session_context, active_case_id, record,
                 )
         case_read_id = (
             active_case_id
@@ -212,7 +261,14 @@ class AskQuestionUseCase:
             and command.object_id is None
             else None
         )
+        if case_read_id is not None and command.task_kind is TaskKind.RETRIEVE:
+            state = await self._investigation_state.get_state(session, case_read_id)
+            if state.last_world_revision != await _current_knowledge_revision(session):
+                return await self._accept_active_case_followup(
+                    session, command, session_context, case_read_id, record,
+                )
         command = _bind_session_target(command, session_context)
+        assert command.task_kind is not None
         next_turn_index = (
             session_context.latest_turn.turn_index + 1 if session_context.latest_turn else 1
         )
@@ -231,8 +287,7 @@ class AskQuestionUseCase:
                 decision_ref=None,
                 investigation_ref=f"case:{investigation.case_id}",
             )
-            await session.commit()
-            return QuestionResultView(
+            result = QuestionResultView(
                 request_id=command.request_id,
                 session_id=session_context.session_id,
                 turn_index=turn.turn_index,
@@ -240,16 +295,84 @@ class AskQuestionUseCase:
                 execution_profile=investigation.execution_profile or "INVESTIGATE",
                 investigation=investigation,
             )
+            complete_command(
+                record, f"{session_context.session_id}:{turn.turn_index}",
+                result.model_dump(mode="json"),
+            )
+            await session.commit()
+            return result
         if self._provider is None:
             raise DependencyUnavailableError("model provider is not configured")
 
-        context = await self._load_context(
-            session,
-            command,
-            session_context=session_context,
-            turn_index=next_turn_index,
-            active_case_id=case_read_id,
+        methodology_mode = (
+            auto_route
+            and command.task_kind is TaskKind.RETRIEVE
+            and not explicit_target
+            and active_case_id is None
+            and not (
+                session_context.latest_turn
+                and session_context.latest_turn.target_object_ids
+            )
+            and is_general_methodology_question(command.question)
         )
+
+        query_intent: QueryIntent | None = None
+        query_intent_model_ref: str | None = None
+        if (
+            auto_route
+            and command.task_kind is TaskKind.RETRIEVE
+            and not methodology_mode
+            and needs_semantic_query(command.question)
+        ):
+            assert self._query_planner_provider is not None
+            try:
+                query_intent = compile_semantic_queries(await plan_semantic_query(
+                    self._query_planner_provider,
+                    question=command.question,
+                    request_id=command.request_id,
+                    session_id=session_context.session_id,
+                    timeout_seconds=command.interactive_timeout_seconds,
+                ))
+                model_request_id = await session.scalar(
+                    select(ModelRequestModel.model_request_id)
+                    .where(
+                        ModelRequestModel.request_owner_ref
+                        == f"product-request:{command.request_id}",
+                        ModelRequestModel.purpose == "product.query_intent",
+                    )
+                    .order_by(ModelRequestModel.created_at.desc())
+                    .limit(1)
+                )
+                if model_request_id:
+                    query_intent_model_ref = f"model-request:{model_request_id}"
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "query intent planning failed; using bounded deterministic search",
+                    extra={"request_id": command.request_id},
+                )
+
+        try:
+            context = await self._load_context(
+                session,
+                command,
+                session_context=session_context,
+                turn_index=next_turn_index,
+                active_case_id=case_read_id,
+                query_intent=query_intent,
+                query_intent_model_ref=query_intent_model_ref,
+                skip_retrieval=methodology_mode,
+            )
+        except LifecycleConflictError as exc:
+            if (
+                case_read_id is None
+                or command.task_kind is not TaskKind.RETRIEVE
+                or exc.detail
+                != "active investigation state must be refreshed before retrieval follow-up"
+            ):
+                raise
+            return await self._accept_active_case_followup(
+                session, command, session_context, case_read_id, record,
+            )
         history_payload = await self._session_history_payload(session, session_context)
         run_id, execution_id, profile = await self._open_sync_runtime(
             session,
@@ -272,6 +395,7 @@ class AskQuestionUseCase:
                 "product_session_id": session_context.session_id,
                 "product_turn_index": next_turn_index,
                 "model_wall_seconds": command.interactive_timeout_seconds,
+                "model_token_reservation": self._model_token_reservation_per_attempt,
             }
             if self._model_payload_persistence is not None:
                 runtime_metadata["model_payload_persistence"] = self._model_payload_persistence
@@ -280,22 +404,94 @@ class AskQuestionUseCase:
                 citation_sources=context.citation_sources,
                 session_context=history_payload,
                 runtime_metadata=runtime_metadata,
+                include_report=True,
+                methodology_mode=methodology_mode,
             )
             if isinstance(proposal, DecisionDraft):
-                decision = DecisionService().decide(
-                    context.state,
-                    proposal,
-                    citation_sources=context.citation_sources,
-                )
+                try:
+                    if methodology_mode and (
+                        not proposal.report_paragraphs
+                        or any(
+                            item.type is not ConclusionType.RECOMMENDATION
+                            or item.evidence_refs
+                            for item in proposal.conclusions
+                        )
+                    ):
+                        raise ValueError(
+                            "general methodology answer must contain only uncited guidance"
+                        )
+                    decision = DecisionService().decide(
+                        context.state,
+                        proposal,
+                        citation_sources=context.citation_sources,
+                    )
+                except ValueError as exc:
+                    logging.getLogger(__name__).warning(
+                        "generated answer rejected by evidence gate for run %s: %s",
+                        run_id,
+                        exc,
+                    )
+                    message = (
+                        "目前还不能可靠回答这个问题。检索到的材料未能形成通过证据校验的结论。"
+                        "因此这次生成的描述不会作为事实呈现。可以补充原始通报或可信分析后继续提问。"
+                        if any("\u4e00" <= char <= "\u9fff" for char in command.question)
+                        else "The retrieved material did not yield a conclusion that passed "
+                        "evidence validation. The generated description will not be presented "
+                        "as fact. Add an original notice or credible analysis and ask again."
+                    )
+                    proposal = DecisionDraft(
+                        case_id=context.state.case_id,
+                        case_revision=context.state.case_revision,
+                        unknowns=[command.question],
+                        answer_payload={"status": "evidence_validation_failed"},
+                        report_paragraphs=[DecisionReportParagraph(text=message)],
+                        stop_reason="evidence_validation_failed",
+                        model_prompt_revision="decision-validation-fallback-v1",
+                    )
+                    decision = DecisionService().decide(
+                        context.state, proposal, citation_sources=context.citation_sources,
+                    )
             else:
                 proposal = DecisionService().request_continuation(context.state, proposal)
-        except Exception:
+                if not proposal.target_objects and len(context.state.targets) == 1:
+                    proposal = proposal.model_copy(
+                        update={"target_objects": list(context.state.targets)}
+                    )
+                if (
+                    not proposal.target_objects
+                    and command.cve_id is None
+                    and command.object_id is None
+                ):
+                    message = unbound_target_message(
+                        command.question, ambiguous=bool(context.state.targets),
+                    )
+                    proposal = DecisionDraft(
+                        case_id=context.state.case_id,
+                        case_revision=context.state.case_revision,
+                        unknowns=[message],
+                        answer_payload={"status": "insufficient_evidence"},
+                        report_paragraphs=[DecisionReportParagraph(text=message)],
+                        stop_reason="no_bound_investigation_target",
+                        model_prompt_revision="decision-model-v4",
+                    )
+                    decision = DecisionService().decide(
+                        context.state, proposal, citation_sources=context.citation_sources,
+                    )
+        except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                stop_reason = "question_deadline_exceeded"
+            elif isinstance(exc, ModelProviderResponseError) and exc.status_code == 402:
+                stop_reason = "question_model_payment_required"
+            elif isinstance(exc, DecisionValidationError):
+                stop_reason = "question_decision_rejected"
+            else:
+                stop_reason = "question_reasoning_failed"
             async with session.begin():
                 await self._execution.finish(
                     session,
                     execution_id,
                     status="failed",
-                    stop_reason="question_reasoning_failed",
+                    stop_reason=stop_reason,
                 )
                 await transition_task_run(
                     session,
@@ -305,8 +501,19 @@ class AskQuestionUseCase:
                     idempotency_key=f"question-failed:{run_id}",
                     stream_name=self._stream_name,
                     producer="product-question",
-                    stop_reason="question_reasoning_failed",
+                    stop_reason=stop_reason,
                 )
+                if record is not None:
+                    record.status = "failed"
+                    record.response_ref = f"task-run:{run_id}"
+            if isinstance(exc, TimeoutError):
+                raise DeadlineExceededError(
+                    "question reasoning exceeded the interactive time limit",
+                    context={
+                        "run_id": run_id,
+                        "timeout_seconds": command.interactive_timeout_seconds,
+                    },
+                ) from exc
             raise
 
         if isinstance(proposal, DecisionDraft):
@@ -342,17 +549,27 @@ class AskQuestionUseCase:
                     decision_ref=decision.decision_id,
                     investigation_ref=None,
                 )
-            return QuestionResultView(
-                request_id=command.request_id,
-                session_id=session_context.session_id,
-                turn_index=turn.turn_index,
-                mode="completed",
-                execution_profile=profile.value,
-                decision=decision_view(decision.model_dump(mode="json"), stored.created_at),
-            )
+                result = QuestionResultView(
+                    request_id=command.request_id,
+                    session_id=session_context.session_id,
+                    turn_index=turn.turn_index,
+                    mode="completed",
+                    execution_profile=profile.value,
+                    decision=decision_view(decision.model_dump(mode="json"), stored.created_at),
+                )
+                complete_command(
+                    record, f"{session_context.session_id}:{turn.turn_index}",
+                    result.model_dump(mode="json"),
+                )
+            return result
 
         continuation_target = _continuation_investigation_target(command, proposal.target_objects)
-        if command.cve_id is None and command.object_id is None and continuation_target is None:
+        if (
+            command.cve_id is None
+            and command.object_id is None
+            and continuation_target is None
+            and not proposal.target_objects
+        ):
             async with session.begin():
                 await self._execution.finish(
                     session,
@@ -373,29 +590,48 @@ class AskQuestionUseCase:
             raise LifecycleConflictError(
                 "question continuation requires a bound target before investigation escalation"
             )
+        verify_retrieved_question = (
+            context.case_ref is None
+            and command.task_kind is TaskKind.RETRIEVE
+            and bool(context.state.tentative)
+            and not context.state.confirmed
+        )
+        evidence_question = (
+            command.question if verify_retrieved_question else proposal.proposition_or_question
+        )
+        evidence_purpose = (
+            "verify_retrieved_answer" if verify_retrieved_question else proposal.purpose
+        )
+        evidence_roles = (
+            list(command.required_source_roles)
+            if verify_retrieved_question
+            else proposal.evidence_contract.required_source_roles
+        )
         if context.case_ref is not None:
             investigation = await self._continue_investigation(
                 session,
                 command,
                 case_id=context.case_ref,
-                question=proposal.proposition_or_question,
-                purpose=proposal.purpose,
-                required_source_roles=proposal.evidence_contract.required_source_roles,
+                question=evidence_question,
+                purpose=evidence_purpose,
+                required_source_roles=evidence_roles,
                 priority=proposal.priority,
             )
         else:
             investigation = await self._start_investigation(
                 session,
                 command,
-                proposal.proposition_or_question,
-                purpose=proposal.purpose,
-                required_source_roles=proposal.evidence_contract.required_source_roles,
+                evidence_question,
+                purpose=evidence_purpose,
+                required_source_roles=evidence_roles,
                 priority=proposal.priority,
                 target_object_id=continuation_target,
+                target_object_ids=(
+                    proposal.target_objects if len(proposal.target_objects) > 1 else None
+                ),
             )
-        # StartInvestigationUseCase commits its durable launch, then the returned
-        # Product projection opens a read transaction. Reuse that transaction for
-        # the parent sync-task terminal record instead of beginning a second one.
+        # The investigation launch, session turn and parent task terminal record
+        # now commit together; only the earlier sync model attempt is durable.
         await self._execution.finish(
             session,
             execution_id,
@@ -426,8 +662,7 @@ class AskQuestionUseCase:
             decision_ref=None,
             investigation_ref=f"case:{investigation.case_id}",
         )
-        await session.commit()
-        return QuestionResultView(
+        result = QuestionResultView(
             request_id=command.request_id,
             session_id=session_context.session_id,
             turn_index=turn.turn_index,
@@ -435,6 +670,52 @@ class AskQuestionUseCase:
             execution_profile=investigation.execution_profile or "INVESTIGATE",
             investigation=investigation,
         )
+        complete_command(
+            record, f"{session_context.session_id}:{turn.turn_index}",
+            result.model_dump(mode="json"),
+        )
+        await session.commit()
+        return result
+
+    async def _accept_active_case_followup(
+        self,
+        session: AsyncSession,
+        command: AskQuestionCommand,
+        session_context: QuestionSessionContext,
+        case_id: str,
+        record: ProductCommandRecordModel | None,
+    ) -> QuestionResultView:
+        assert command.task_kind is not None
+        investigation = await self._continue_investigation(
+            session, command, case_id=case_id,
+        )
+        turn = await self._sessions.append_turn(
+            session,
+            session_id=session_context.session_id,
+            principal=command.principal,
+            request_id=command.request_id,
+            question=command.question,
+            task_kind=command.task_kind.value,
+            target_object_ids=investigation.target_object_ids,
+            knowledge_revision=await _current_knowledge_revision(session),
+            context_id=None,
+            decision_ref=None,
+            investigation_ref=f"case:{investigation.case_id}",
+        )
+        result = QuestionResultView(
+            request_id=command.request_id,
+            session_id=session_context.session_id,
+            turn_index=turn.turn_index,
+            mode="accepted",
+            execution_profile=investigation.execution_profile or "INVESTIGATE",
+            investigation=investigation,
+        )
+        complete_command(
+            record, f"{session_context.session_id}:{turn.turn_index}",
+            result.model_dump(mode="json"),
+        )
+        await session.commit()
+        return result
 
     async def _open_sync_runtime(
         self,
@@ -490,6 +771,11 @@ class AskQuestionUseCase:
             relation_refs=list(context.relation_refs),
             evidence_refs=list(context.evidence_refs),
             retrieval_invocation_refs=list(context.retrieval_invocation_refs),
+            query_intent=(
+                cast(dict[str, JsonValue], context.query_intent.model_dump(mode="json"))
+                if context.query_intent is not None else None
+            ),
+            query_intent_model_ref=context.query_intent_model_ref,
             policy_context_ref=f"policy-context:{policy.policy_revision}",
             capability_envelope_ref=(
                 "capability:question:case-read-v1"
@@ -518,6 +804,10 @@ class AskQuestionUseCase:
                     "wall_seconds": Decimal(command.interactive_timeout_seconds),
                     "agent_turns": Decimal(1),
                     "tool_calls": Decimal(0),
+                    "model_tokens": Decimal(
+                        self._model_token_reservation_per_attempt * self._model_max_attempts
+                    ),
+                    "retries": Decimal(max(0, self._model_max_attempts - 1)),
                 }
             ),
         )
@@ -615,6 +905,9 @@ class AskQuestionUseCase:
         session_context: QuestionSessionContext,
         turn_index: int,
         active_case_id: str | None = None,
+        query_intent: QueryIntent | None = None,
+        query_intent_model_ref: str | None = None,
+        skip_retrieval: bool = False,
     ) -> _QuestionContext:
         if active_case_id is not None:
             return await self._load_active_case_context(
@@ -623,11 +916,11 @@ class AskQuestionUseCase:
                 session_context=session_context,
                 turn_index=turn_index,
                 case_id=active_case_id,
+                query_intent=query_intent,
+                query_intent_model_ref=query_intent_model_ref,
             )
         view = await _resolve_optional_target(session, command)
-        revision = int(
-            await session.scalar(select(func.max(KnowledgeRevisionModel.revision))) or 0
-        )
+        revision = int(await session.scalar(select(func.max(KnowledgeRevisionModel.revision))) or 0)
         confirmed: list[InvestigationStateItem] = []
         tentative: list[InvestigationStateItem] = []
         citations: dict[str, CitationSource] = {}
@@ -724,15 +1017,16 @@ class AskQuestionUseCase:
                     added += 1
                     if added >= _QUESTION_MAX_SECOND_HOP_RELATIONS:
                         break
-        if command.task_kind is TaskKind.RETRIEVE:
-            candidates, invocation_ref = await self._retrieve_candidates(
+        if command.task_kind is TaskKind.RETRIEVE and not skip_retrieval:
+            candidates, invocation_refs = await self._retrieve_candidates(
                 session,
                 command,
                 session_context=session_context,
                 turn_index=turn_index,
                 revision=revision,
+                query_intent=query_intent,
             )
-            retrieval_invocation_refs.append(invocation_ref)
+            retrieval_invocation_refs.extend(invocation_refs)
             for candidate in candidates:
                 chunk_id = candidate.document_chunk_id
                 text = candidate.payload.get("text")
@@ -787,6 +1081,8 @@ class AskQuestionUseCase:
             relation_refs=_stable_unique(relation_refs),
             evidence_refs=_stable_unique(evidence_refs),
             retrieval_invocation_refs=_stable_unique(retrieval_invocation_refs),
+            query_intent=query_intent,
+            query_intent_model_ref=query_intent_model_ref,
         )
 
     async def _load_active_case_context(
@@ -797,13 +1093,12 @@ class AskQuestionUseCase:
         session_context: QuestionSessionContext,
         turn_index: int,
         case_id: str,
+        query_intent: QueryIntent | None = None,
+        query_intent_model_ref: str | None = None,
     ) -> _QuestionContext:
         state = await self._investigation_state.get_state(session, case_id)
         current_revision = await _current_knowledge_revision(session)
-        if (
-            command.task_kind is TaskKind.RETRIEVE
-            and state.last_world_revision != current_revision
-        ):
+        if command.task_kind is TaskKind.RETRIEVE and state.last_world_revision != current_revision:
             raise LifecycleConflictError(
                 "active investigation state must be refreshed before retrieval follow-up",
                 context={
@@ -814,8 +1109,7 @@ class AskQuestionUseCase:
             )
 
         citations = {
-            item.evidence_ref: item
-            for item in await _citation_sources_for_state(session, state)
+            item.evidence_ref: item for item in await _citation_sources_for_state(session, state)
         }
         evidence_refs = _state_evidence_refs(state)
         relation_refs = _stable_unique(
@@ -831,14 +1125,15 @@ class AskQuestionUseCase:
         question_state = _question_state_projection(state, goal=command.question)
 
         if command.task_kind is TaskKind.RETRIEVE:
-            candidates, invocation_ref = await self._retrieve_candidates(
+            candidates, invocation_refs = await self._retrieve_candidates(
                 session,
                 command,
                 session_context=session_context,
                 turn_index=turn_index,
                 revision=current_revision,
+                query_intent=query_intent,
             )
-            retrieval_invocation_refs.append(invocation_ref)
+            retrieval_invocation_refs.extend(invocation_refs)
             retrieved_items: list[InvestigationStateItem] = []
             for candidate in candidates:
                 chunk_id = candidate.document_chunk_id
@@ -884,6 +1179,8 @@ class AskQuestionUseCase:
             relation_refs=relation_refs,
             evidence_refs=_stable_unique(evidence_refs),
             retrieval_invocation_refs=_stable_unique(retrieval_invocation_refs),
+            query_intent=query_intent,
+            query_intent_model_ref=query_intent_model_ref,
         )
 
     async def _retrieve_candidates(
@@ -894,11 +1191,146 @@ class AskQuestionUseCase:
         session_context: QuestionSessionContext,
         turn_index: int,
         revision: int,
+        query_intent: QueryIntent | None = None,
+    ) -> tuple[list[RetrievedCandidate], list[str]]:
+        carried = await self._cited_source_followup(
+            session, command, session_context=session_context,
+            turn_index=turn_index, revision=revision,
+        )
+        if carried is not None:
+            return carried
+        found: dict[str, RetrievedCandidate] = {}
+        invocation_refs: list[str] = []
+        if query_intent is not None:
+            phrases = list(dict.fromkeys(query_intent.compiled_queries))[:4]
+            per_query_limit = max(1, command.retrieval_limit // len(phrases))
+            for phrase in phrases:
+                candidates, invocation_ref = await self._retrieve_query(
+                    session, command, query=phrase,
+                    session_context=session_context, turn_index=turn_index,
+                    revision=revision, limit=per_query_limit,
+                )
+                invocation_refs.append(invocation_ref)
+                for candidate in candidates:
+                    found.setdefault(candidate.candidate_id, candidate)
+            if found:
+                return list(found.values())[:command.retrieval_limit], invocation_refs
+        for query in lexical_queries(command.question):
+            if (
+                query != command.question.strip()
+                and query.isascii()
+                and query.isalpha()
+                and len(query) >= 6
+            ):
+                compact_candidates, compact_ref = await self._retrieve_query(
+                    session, command, query=query, session_context=session_context,
+                    turn_index=turn_index, revision=revision, compact_name=True,
+                )
+                invocation_refs.append(compact_ref)
+                for candidate in compact_candidates:
+                    found.setdefault(candidate.candidate_id, candidate)
+                if found:
+                    break
+            candidates, invocation_ref = await self._retrieve_query(
+                session, command, query=query, session_context=session_context,
+                turn_index=turn_index, revision=revision,
+            )
+            invocation_refs.append(invocation_ref)
+            for candidate in candidates:
+                found.setdefault(candidate.candidate_id, candidate)
+            if found:
+                break
+        return list(found.values())[:command.retrieval_limit], invocation_refs
+
+    async def _cited_source_followup(
+        self, session: AsyncSession, command: AskQuestionCommand, *,
+        session_context: QuestionSessionContext, turn_index: int, revision: int,
+    ) -> tuple[list[RetrievedCandidate], list[str]] | None:
+        """Re-read one explicitly referenced source, never promote chat text to evidence."""
+        reference = re.search(
+            r"(?:同一|这|该)(?:篇|份)([^：:，,。；;]{0,24}?)(?:报道|报告|文章|文档|材料)",  # noqa: RUF001
+            command.question,
+        )
+        if (
+            command.cve_id is not None
+            or reference is None or needs_semantic_query(command.question)
+            or len(lexical_queries(command.question)) != 1
+            or re.search(r"另一|其他|其它|换成|改为", command.question)
+        ):
+            return None
+        # resolve() already checks ownership and limits the history to four turns.
+        # A failed, uncited turn may intervene; an actual new outcome is a boundary.
+        for turn in reversed(session_context.turns):
+            if turn.investigation_ref is not None or turn.decision_ref is None:
+                return None
+            decision = await self._decisions.get_optional(session, turn.decision_ref)
+            if decision is None:
+                return None
+            if not decision.citations:
+                if decision.stop_reason in {
+                    "no_bound_investigation_target", "evidence_validation_failed",
+                }:
+                    continue
+                return None
+            qualifier = reference.group(1).strip()
+            if qualifier and qualifier not in turn.question:
+                return None
+            refs = _stable_unique([item.evidence_ref for item in decision.citations])
+            sources = {item.source_ref for item in decision.citations}
+            if (
+                len(sources) != 1 or None in sources
+                or not 1 <= len(refs) <= command.retrieval_limit
+                or any(not ref.startswith("document-chunk:") for ref in refs)
+            ):
+                return None
+            candidates = await self._retrieval.by_chunk_refs(session, refs=refs)
+            targets = {item.object_id for item in candidates}
+            if len(candidates) != len(refs) or len(targets) != 1 or None in targets:
+                return None
+            target = candidates[0].object_id
+            assert target is not None
+            if command.object_id is not None and command.object_id != target:
+                return None
+            current = await DocumentRetrievalOperator().for_object(
+                session, object_id=target, limit=100,
+            )
+            current_refs = {_document_chunk_ref(item) for item in current}
+            if not set(refs).issubset(current_refs):
+                return None
+            invocation = await self._retrieval_invocations.record(
+                session, request_owner_ref=f"product-request:{command.request_id}",
+                product_session_id=session_context.session_id, product_turn_index=turn_index,
+                request=RetrievalRequestCoordinate(
+                    operator="document_chunk_refs", operator_revision="decision-cited-current-v1",
+                    query_digest=sha256("\n".join(refs).encode()).hexdigest(),
+                    knowledge_revision=revision, limit=command.retrieval_limit,
+                    source_ids=sorted({item.source_id for item in candidates if item.source_id}),
+                ),
+                result_refs=refs, disposition=RetrievalDisposition.EXECUTED,
+            )
+            return candidates, [invocation.ref]
+        return None
+
+    async def _retrieve_query(
+        self,
+        session: AsyncSession,
+        command: AskQuestionCommand,
+        *,
+        query: str,
+        compact_name: bool = False,
+        session_context: QuestionSessionContext,
+        turn_index: int,
+        revision: int,
+        limit: int | None = None,
     ) -> tuple[list[RetrievedCandidate], str]:
-        request = RetrievalRequestCoordinate.lexical(
-            query=command.question,
-            knowledge_revision=revision,
-            limit=command.retrieval_limit,
+        bounded_limit = limit or command.retrieval_limit
+        request = (
+            RetrievalRequestCoordinate.compact_name(
+                query=query, knowledge_revision=revision, limit=bounded_limit,
+            )
+            if compact_name else RetrievalRequestCoordinate.lexical(
+                query=query, knowledge_revision=revision, limit=bounded_limit,
+            )
         )
         started_at = datetime.now(UTC)
         reusable = await self._retrieval_invocations.find_reusable(
@@ -910,21 +1342,45 @@ class AskQuestionUseCase:
         candidates: list[RetrievedCandidate] | None = None
         disposition = RetrievalDisposition.EXECUTED
         reuse_of_invocation_id: str | None = None
-        if reusable is not None:
-            replayed = await self._retrieval.by_chunk_refs(
-                session,
-                refs=reusable.result_refs,
-            )
-            if len(replayed) == len(reusable.result_refs):
-                candidates = replayed
-                disposition = RetrievalDisposition.REUSED
-                reuse_of_invocation_id = reusable.invocation_id
-        if candidates is None:
-            candidates = await self._retrieval.search(
-                session,
-                query=command.question,
-                limit=command.retrieval_limit,
-            )
+        try:
+            if reusable is not None:
+                replayed = await self._retrieval.by_chunk_refs(
+                    session,
+                    refs=reusable.result_refs,
+                )
+                if len(replayed) == len(reusable.result_refs):
+                    candidates = replayed
+                    disposition = RetrievalDisposition.REUSED
+                    reuse_of_invocation_id = reusable.invocation_id
+            if candidates is None:
+                candidates = await (
+                    self._retrieval.search_compact_name(
+                        session, query=query, limit=bounded_limit,
+                    ) if compact_name else self._retrieval.search(
+                        session, query=query, limit=bounded_limit,
+                    )
+                )
+        except Exception as exc:
+            # No TaskRun/Context exists yet. Roll back any provisional command
+            # claim, then commit only this failed physical retrieval attempt.
+            await session.rollback()
+            try:
+                await self._retrieval_invocations.record_failed(
+                    session,
+                    request_owner_ref=f"product-request:{command.request_id}",
+                    product_session_id=session_context.session_id,
+                    product_turn_index=turn_index,
+                    request=request,
+                    failure_class=type(exc).__name__,
+                    started_at=started_at,
+                )
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                logging.getLogger(__name__).exception(
+                    "failed to persist retrieval attempt", extra={"request_id": command.request_id}
+                )
+            raise
         invocation = await self._retrieval_invocations.record(
             session,
             request_owner_ref=f"product-request:{command.request_id}",
@@ -948,21 +1404,30 @@ class AskQuestionUseCase:
         required_source_roles: list[str] | None = None,
         priority: int | None = None,
         target_object_id: str | None = None,
+        target_object_ids: list[str] | None = None,
     ):
         kind = command.task_kind
+        assert kind is not None
         if kind in {TaskKind.LOOKUP, TaskKind.RETRIEVE}:
             kind = TaskKind.INVESTIGATE_RELATION
         result = await StartInvestigationUseCase(
             policy_path=self._policy_path,
             task_event_stream_name=self._stream_name,
+            model_token_reservation_per_attempt=self._model_token_reservation_per_attempt,
+            model_max_attempts=self._model_max_attempts,
         ).execute(
             session,
             StartInvestigationCommand(
                 principal=command.principal,
                 request_id=command.request_id,
                 trace_id=command.trace_id,
-                cve_id=(None if target_object_id is not None else command.cve_id),
-                object_id=target_object_id or command.object_id,
+                cve_id=(
+                    None if target_object_id is not None or target_object_ids else command.cve_id
+                ),
+                object_id=(
+                    None if target_object_ids else target_object_id or command.object_id
+                ),
+                object_ids=target_object_ids or [],
                 goal=command.question,
                 evidence_question=evidence_question,
                 purpose=purpose,
@@ -978,6 +1443,7 @@ class AskQuestionUseCase:
                 agent_turns=command.agent_turns,
                 tool_calls=command.tool_calls,
             ),
+            commit=False,
         )
         return result.investigation
 
@@ -993,11 +1459,14 @@ class AskQuestionUseCase:
         priority: int | None = None,
     ):
         kind = command.task_kind
+        assert kind is not None
         if kind in {TaskKind.LOOKUP, TaskKind.RETRIEVE}:
             kind = TaskKind.INVESTIGATE_RELATION
         result = await ContinueInvestigationUseCase(
             policy_path=self._policy_path,
             task_event_stream_name=self._stream_name,
+            model_token_reservation_per_attempt=self._model_token_reservation_per_attempt,
+            model_max_attempts=self._model_max_attempts,
         ).execute(
             session,
             ContinueInvestigationCommand(
@@ -1019,6 +1488,7 @@ class AskQuestionUseCase:
                 agent_turns=command.agent_turns,
                 tool_calls=command.tool_calls,
             ),
+            commit=False,
         )
         return result.investigation
 
@@ -1108,9 +1578,7 @@ def _question_state_projection(
         return [
             item.model_copy(
                 update={
-                    "evidence_refs": [
-                        _canonical_evidence_ref(ref) for ref in item.evidence_refs
-                    ]
+                    "evidence_refs": [_canonical_evidence_ref(ref) for ref in item.evidence_refs]
                 }
             )
             for item in items
@@ -1132,26 +1600,9 @@ async def _citation_sources_for_state(
     session: AsyncSession,
     state: InvestigationState,
 ) -> list[CitationSource]:
-    refs = _state_evidence_refs(state)
-    result: list[CitationSource] = []
-    for ref in sorted(refs):
-        link = await session.get(EvidenceLinkModel, ref.removeprefix("evidence:"))
-        if link is None:
-            continue
-        observation = await session.get(ObservationModel, link.observation_id)
-        if observation is None:
-            continue
-        source_ref = f"source:{observation.source_id}:{observation.external_object_id}"
-        if observation.external_revision:
-            source_ref += f"@{observation.external_revision}"
-        result.append(
-            CitationSource(
-                evidence_ref=ref,
-                source_ref=source_ref,
-                locator=cast(dict[str, JsonValue], dict(link.locator)),
-            )
-        )
-    return result
+    return await decision_citation_sources(
+        session, _question_state_projection(state, goal=state.goal)
+    )
 
 
 def _evidence_refs(

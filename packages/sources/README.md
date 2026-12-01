@@ -10,6 +10,14 @@
 
 `DiscoveryBatch.rate_limit_state` is the optional provider-budget observation returned by scheduled discovery. It carries provider-reported quota state and the adapter's actual request count for that discovery pass; it does not decide scheduling itself. `github-target-repos` records the GitHub primary-rate-limit headers from the latest response plus the number of repo requests made in the pass, so `packages.monitoring` can choose the next due time without duplicating GitHub protocol logic.
 
+`slowmist-reports` follows the 2026 Mid-year English PDF linked from SlowMist's official report index. The publisher page is retained in request metadata; the download is hosted by Google Drive and needs the configured source proxy on this deployment. `DirectDocumentAdapter` accepts verified PDF bytes even when the response uses `application/octet-stream`, then hands them to the PDF parser. Redirects outside the source's explicit host allowlist remain rejected.
+
+For `html_index` on-demand URL queries, the adapter reads a bounded `h1` from the fetched HTML when discovery did not supply a title. The title remains source-derived request metadata; the article parser separately chooses body content, so a related-post card cannot provide the document excerpt for an unrelated headline.
+HTML index reads validate the URL before every redirect; a `Location` outside configured HTTPS hosts is rejected before any request reaches it. InvestigationRole may invoke this adapter only through its registered-source Capability binding, which additionally binds one public primary/authority/forensic source and the TaskContract target before promoting the raw page to durable Evidence. A bounded index title match is a discovery lead, not a fact claim.
+The registered GitHub repository adapter also supports an on-demand pull-request file listing. InvestigationRole reads the PR metadata and at most the first 100 changed-file records into one promoted investigation observation, retaining the original API payload and a bounded patch excerpt. `possibly_truncated` and missing `patch` remain explicit; a changed-file listing is evidence of code changes, not proof by itself that a vulnerability is fixed.
+
+The same adapter accepts a bounded same-repository commit-to-release comparison. It reads GitHub's Compare API with an exact fix SHA and release tag, then the release-by-tag record. The investigation capability requires a published release and records both raw responses together; only `ahead` or `identical` comparison statuses indicate the fix commit is in the queried tag's ancestry. This does not attest a deployed artifact.
+
 `IngestEnvelope` is the handoff into M1/M2. It carries acquisition-run identity, source/object identity, source timestamps, observation time, provider revision when available, media type, payload/body, request metadata, content hash, and idempotency key. JSON payloads are canonicalized before hashing. The idempotency identity is:
 
 ```text
@@ -41,6 +49,12 @@ One provider may expose multiple source streams. The eight product categories ar
 The source inventory also owns the public continuous-monitoring measurement epoch and the fresh/recent event horizons. Rows before that epoch remain available for bootstrap and corpus-prefill work but cannot enter public live-throughput or freshness claims. `scheduled monitor` has one precise runtime meaning: a synchronized executable source with `SourceModel.enabled=true` and `schedule_policy.enabled != false`. Product catalog entries, executable sources, scheduled monitors, and eight-category coverage are therefore four related but distinct counts.
 
 A product source category counts as executable coverage only when the inventory has an `owned` fixed/grouped owner whose adapter/runtime owner can be constructed. `partial` ownership, `dynamic_resolution`, and a successful point-in-time live probe do not create a new supported category. Live reachability remains an operational snapshot rather than taxonomy/coverage evidence.
+
+## Research and tool discovery additions
+
+Registered source definitions now include CrowdStrike research, Hugging Face security, METR, Transluce and the REA project. Definitions still carry explicit provider hosts, source authority and schedule intent; catalogue presence is not a live reachability guarantee. arXiv discovery uses a six-hour cadence and Transluce discovery uses its actual publication index.
+
+`html_article_metadata.py` extracts article metadata without mixing related-page headlines into the selected article. Publication date-only values remain distinct from timezone-aware timestamps; observation time is never substituted for publication time. Current registry startup and bounded library-import commands synchronize definitions and schedule state through the monitoring owner, preserving existing cursors and backoff.
 
 ## Registry and adapter extension
 
@@ -84,6 +98,15 @@ formal replay can therefore rebuild gold directly from the persisted provider by
 the production normalizer. CPE-bearing CVE5 products use the same canonical CPE product identity as
 NVD, while non-CPE package/vendor-product entries use source-scoped stable identities rather than
 guessing an ecosystem.
+
+The scheduled cvelistV5 delta log is reverse chronological upstream. Discovery sorts by
+`fetchTime` rather than relying on array order, bootstraps from the newest entry, and
+bounds each poll by `discovery_method.max_items`. During catch-up, the cursor retains a
+per-CVE processed revision marker and `backfill_pending=true`; newly disclosed changes
+are selected before historical backlog, while unfinished refs remain eligible. The
+high-water timestamp advances only after all refs in that interval have been fetched
+and admitted. Transient transport disconnects receive a bounded retry; a failed poll
+retains its prior cursor and safely replays accepted refs.
 
 FIRST EPSS is modeled as its own fixed on-demand source (`first-epss`) rather than as a field owned by GitHub Advisory. The adapter preserves the provider score date as `external_revision` / `updated_at`, and the M3 mapper carries `source_semantics=first_epss` plus `score_date` into canonical EPSS claims. This lets evaluation and replay distinguish daily point-in-time scores instead of treating EPSS as an unversioned mutable scalar. CLI refresh paths synchronize version-controlled source definitions into PostgreSQL before creating AcquisitionRuns, so newly added providers cannot fail the source foreign-key boundary merely because the registry has not been manually seeded yet.
 

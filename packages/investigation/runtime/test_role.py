@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from apps.runtime_models import register_runtime_models
 from apps.watch_runtime import RuntimeWatchWakeAdmission
+from packages.intelligence.knowledge.vocabulary import EnrichmentDimension
 from packages.intelligence.storage.evidence_models import ObservationModel
 from packages.intelligence.storage.knowledge_models import (
     EvidenceLinkModel,
@@ -19,10 +21,12 @@ from packages.investigation.cases.service import CaseService
 from packages.investigation.perception.contracts import (
     EvidenceRequirement,
     EvidenceTarget,
+    Percept,
     PerceptionOperation,
     PerceptionRequest,
     PerceptionTarget,
 )
+from packages.investigation.perception.runtime import PerceptionRuntime
 from packages.investigation.runtime.contracts import (
     DelegationAction,
     DelegationResult,
@@ -39,6 +43,8 @@ from packages.investigation.runtime.watch import WatchWakeDisposition, WatchWake
 from packages.investigation.state.contracts import (
     EvidenceNeedContract,
     ProposedState,
+    ReasoningRelation,
+    ReasoningSemantics,
     StatePatch,
     StatePatchOperation,
 )
@@ -98,7 +104,9 @@ async def _database():
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
-async def _seed_case_need_and_evidence(session) -> tuple[str, str, str, str]:
+async def _seed_case_need_and_evidence(
+    session, *, source_role: str = "primary"
+) -> tuple[str, str, str, str]:
     revision = KnowledgeRevisionModel(committed_at=NOW)
     session.add(revision)
     await session.flush()
@@ -119,7 +127,7 @@ async def _seed_case_need_and_evidence(session) -> tuple[str, str, str, str]:
             adapter_type="fixture",
             source_class="vendor_security_material",
             authority_scope=["fix_status"],
-            source_role="primary",
+            source_role=source_role,
             source_family="vendor",
             upstream_source=None,
             access_mode="fixture",
@@ -205,6 +213,7 @@ async def _create_run(
     need_id: str,
     task_kind: TaskKind = TaskKind.VERIFY_VERSION_FIX,
     deadline_at: datetime | None = None,
+    agent_turns: int = 8,
 ) -> str:
     run_id = str(uuid4())
     contract = build_investigation_contract(
@@ -246,7 +255,7 @@ async def _create_run(
         task_run_id=run_id,
         limits=BudgetLimits(
             quantities={
-                "agent_turns": Decimal("8"),
+                "agent_turns": Decimal(agent_turns),
                 "tool_calls": Decimal("4"),
             }
         ),
@@ -317,10 +326,119 @@ class _PerceiveThenPatchPlanner:
         )
 
 
+class _RejectedThenValidPatchPlanner(_PerceiveThenPatchPlanner):
+    def __init__(self) -> None:
+        self.evidence_handles: list[str] = []
+        self.rejection_seen = False
+
+    async def next_action(self, frame: InvestigationFrame):
+        if frame.last_percept and frame.last_percept.evidence_handles:
+            self.evidence_handles = frame.last_percept.evidence_handles
+            valid = await super().next_action(frame)
+            invalid_operation = valid.patch.operations[0].model_copy(
+                update={
+                    "reasoning_relation": ReasoningRelation(
+                        relation_type="supports", semantics=ReasoningSemantics.INFERRED
+                    )
+                }
+            )
+            return StatePatchAction(
+                patch=valid.patch.model_copy(update={"operations": [invalid_operation]})
+            )
+        if frame.last_percept and frame.last_percept.unresolved:
+            self.rejection_seen = any(
+                item.startswith("state_patch_rejected:inferred reasoning relation")
+                for item in frame.last_percept.unresolved
+            )
+            assert self.rejection_seen
+            assert frame.selected_need is not None
+            return StatePatchAction(
+                patch=StatePatch(
+                    patch_id=f"retry:{frame.iteration}",
+                    case_id=frame.state.case_id,
+                    base_case_revision=frame.state.case_revision,
+                    producer="InvestigationRole:test-planner",
+                    operations=[
+                        StatePatchOperation(
+                            proposition="Vendor advisory establishes fixed release v0.22.0",
+                            target_ref=f"object:{frame.selected_need.target_objects[0]}",
+                            proposed_state=ProposedState.CONFIRMED,
+                            evidence_refs=self.evidence_handles,
+                            resolves_need_id=frame.selected_need.need_id,
+                        )
+                    ],
+                )
+            )
+        return await super().next_action(frame)
+
+
+@pytest.mark.asyncio
+async def test_rejected_model_patch_returns_feedback_and_allows_valid_retry() -> None:
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        planner = _RejectedThenValidPatchPlanner()
+        outcome = await InvestigationRoleRuntime(
+            factory, planner, stream_name=STREAM, now=lambda: NOW
+        ).run(run_id)
+        assert planner.rejection_seen
+        assert outcome.run_status is TaskRunStatus.COMPLETED
+    finally:
+        await engine.dispose()
+
+
 class _WaitPlanner:
     async def next_action(self, frame: InvestigationFrame):
         del frame
         return WaitAction(reason="waiting_for_world_update")
+
+
+class _RepeatedInspectPlanner:
+    def __init__(self, object_id: str) -> None:
+        self.object_id = object_id
+        self.calls = 0
+
+    async def next_action(self, frame: InvestigationFrame):
+        self.calls += 1
+        return PerceptionAction(
+            request=PerceptionRequest(
+                request_id=f"inspect:{frame.iteration}",
+                operation=PerceptionOperation.INSPECT,
+                target=PerceptionTarget(object_id=self.object_id),
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_investigation_role_honors_admitted_turn_budget_above_eight() -> None:
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session,
+                case_id=case_id,
+                object_id=object_id,
+                need_id=need_id,
+                agent_turns=10,
+            )
+        planner = _RepeatedInspectPlanner(object_id)
+        outcome = await InvestigationRoleRuntime(
+            factory,
+            planner,
+            no_progress_limit=20,
+            stream_name=STREAM,
+            now=lambda: NOW,
+        ).run(run_id)
+        assert planner.calls == 10
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.iterations == 10
+    finally:
+        await engine.dispose()
 
 
 class _PrematureSuccessPlanner:
@@ -381,15 +499,21 @@ class _DelegatePlanner:
                 delegation_id="fill-fix-remediation",
                 target_object_id=frame.selected_need.target_objects[0],
                 cve_id="CVE-2026-61616",
-                required_dimensions=["fix_remediation"],
+                required_dimensions=[EnrichmentDimension.FIX_REMEDIATION],
                 reason="missing durable fix boundary evidence",
             )
         )
 
 
 class _DelegationPort:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        child_status: TaskRunStatus | None = None,
+        child_stop_reason: str | None = None,
+    ) -> None:
         self.calls: list[tuple[str, EnrichmentDelegationRequest]] = []
+        self.child_status = child_status
+        self.child_stop_reason = child_stop_reason
 
     async def delegate_enrichment(self, *, parent_run_id, request):
         self.calls.append((parent_run_id, request))
@@ -397,7 +521,38 @@ class _DelegationPort:
             child_run_id="child-enrichment-1",
             child_context_ref="context:child-enrichment-1@1",
             child_execution_ref="execution:child-enrichment-1",
+            child_status=self.child_status,
+            child_stop_reason=self.child_stop_reason,
         )
+
+
+class _DelegateThenPatchPlanner(_PerceiveThenPatchPlanner):
+    async def next_action(self, frame: InvestigationFrame):
+        if frame.last_percept is None:
+            return await _DelegatePlanner().next_action(frame)
+        return await super().next_action(frame)
+
+
+class _DelegateFailureFallbackPlanner(_PerceiveThenPatchPlanner):
+    async def next_action(self, frame: InvestigationFrame):
+        if frame.last_percept is None:
+            return await _DelegatePlanner().next_action(frame)
+        if "delegated_enrichment_failed" in frame.last_percept.unresolved:
+            assert frame.selected_need is not None
+            assert "child_stop_reason:source_unavailable" in frame.last_percept.unresolved
+            assert frame.last_percept.target_refs == [frame.selected_need.target_objects[0]]
+            return await _PerceiveThenPatchPlanner().next_action(
+                frame.model_copy(update={"last_percept": None})
+            )
+        return await super().next_action(frame)
+
+
+class _NoDelegationPortPlanner:
+    async def next_action(self, frame: InvestigationFrame):
+        if frame.last_percept is None:
+            return await _DelegatePlanner().next_action(frame)
+        assert frame.last_percept.unresolved == ["delegated_enrichment_unavailable"]
+        return StopAction(reason="no_permitted_enrichment_route")
 
 
 @pytest.mark.asyncio
@@ -430,6 +585,8 @@ async def test_investigation_role_perceives_evidence_commits_state_and_completes
             assert state.case_revision == 4
             assert len(state.confirmed) == 1
             assert state.confirmed[0].evidence_refs == [evidence_id]
+            context = await get_task_context(session, run_id)
+            assert evidence_id in context.evidence_refs
             events = await list_task_events(session, run_id)
         assert [event.event_type.value for event in events] == [
             "TaskCreated",
@@ -441,6 +598,232 @@ async def test_investigation_role_perceives_evidence_commits_state_and_completes
             "ContextUpdated",
             "TaskCompleted",
         ]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resolution_contract_failure_preserves_source_supported_findings() -> None:
+    class PartialFindingPlanner:
+        async def next_action(self, frame: InvestigationFrame):
+            assert frame.selected_need is not None
+            if frame.state.confirmed:
+                assert frame.last_percept is not None
+                assert any(
+                    item.startswith("resolution_deferred:required source role missing")
+                    for item in frame.last_percept.unresolved
+                )
+                return StopAction(reason="primary_source_still_needed")
+            if frame.last_percept is None:
+                return PerceptionAction(
+                    request=PerceptionRequest(
+                        request_id="read-reference",
+                        operation=PerceptionOperation.INSPECT,
+                        target=PerceptionTarget(
+                            evidence_targets=[
+                                EvidenceTarget(
+                                    target_kind="object",
+                                    target_id=frame.state.targets[0],
+                                )
+                            ]
+                        ),
+                    )
+                )
+            return StatePatchAction(
+                patch=StatePatch(
+                    patch_id="source-attributed-finding",
+                    case_id=frame.state.case_id,
+                    base_case_revision=frame.state.case_revision,
+                    producer="InvestigationRole:test-planner",
+                    operations=[
+                        StatePatchOperation(
+                            proposition="The reference document reports a possible fix.",
+                            target_ref=f"object:{frame.state.targets[0]}",
+                            proposed_state=ProposedState.CONFIRMED,
+                            evidence_refs=list(frame.last_percept.evidence_handles),
+                            resolves_need_id=frame.selected_need.need_id,
+                        )
+                    ],
+                )
+            )
+
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, evidence_id = await _seed_case_need_and_evidence(
+                session, source_role="reference"
+            )
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory, PartialFindingPlanner(), stream_name=STREAM, now=lambda: NOW
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.open_need_ids == [need_id]
+        async with factory() as session:
+            state = await InvestigationStateService().get_state(session, case_id)
+            events = await list_task_events(session, run_id)
+        assert len(state.confirmed) == 1
+        assert state.confirmed[0].evidence_refs == [evidence_id]
+        assert [event.event_type for event in events].count(
+            TaskEventType.INVESTIGATION_STATE_CHANGED
+        ) == 1
+        assert any(
+            event.payload_ref.startswith("evidence-need-resolution-deferred:") for event in events
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_repeating_unmet_source_contract_stops_with_specific_reason() -> None:
+    class RepeatingClosurePlanner:
+        async def next_action(self, frame: InvestigationFrame):
+            assert frame.selected_need is not None
+            if frame.iteration == 1:
+                return PerceptionAction(
+                    request=PerceptionRequest(
+                        request_id="read-reference-once",
+                        operation=PerceptionOperation.INSPECT,
+                        target=PerceptionTarget(
+                            evidence_targets=[
+                                EvidenceTarget(target_kind="object", target_id=object_id)
+                            ]
+                        ),
+                    )
+                )
+            return StatePatchAction(
+                patch=StatePatch(
+                    patch_id=f"try-close:{frame.iteration}",
+                    case_id=case_id,
+                    base_case_revision=frame.state.case_revision,
+                    producer="InvestigationRole:test-planner",
+                    operations=[
+                        StatePatchOperation(
+                            proposition="The reference document reports a possible fix.",
+                            target_ref=f"object:{object_id}",
+                            proposed_state=ProposedState.CONFIRMED,
+                            evidence_refs=[evidence_id],
+                            resolves_need_id=need_id,
+                        )
+                    ],
+                )
+            )
+
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, evidence_id = await _seed_case_need_and_evidence(
+                session, source_role="reference"
+            )
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory, RepeatingClosurePlanner(), stream_name=STREAM, now=lambda: NOW
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.stop_reason == "evidence_contract_unmet"
+        assert outcome.result.iterations == 4
+        async with factory() as session:
+            state = await InvestigationStateService().get_state(session, case_id)
+        assert len(state.confirmed) == 1
+        assert state.evidence_need_ids == [need_id]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reasserting_same_finding_is_not_investigation_progress() -> None:
+    class RepeatPlanner:
+        async def next_action(self, frame: InvestigationFrame):
+            return StatePatchAction(
+                patch=StatePatch(
+                    patch_id=f"repeat:{frame.iteration}",
+                    case_id=frame.state.case_id,
+                    base_case_revision=frame.state.case_revision,
+                    producer="InvestigationRole:test-planner",
+                    operations=[
+                        StatePatchOperation(
+                            proposition="The advisory reports a fixed release.",
+                            target_ref=f"object:{object_id}",
+                            proposed_state=ProposedState.CONFIRMED,
+                            evidence_refs=[evidence_id],
+                        )
+                    ],
+                )
+            )
+
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, evidence_id = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory, RepeatPlanner(), stream_name=STREAM, now=lambda: NOW
+        ).run(run_id)
+        assert outcome.result.stop_reason == "no_progress"
+        assert outcome.result.iterations == 3
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_investigation_role_keeps_distinct_percepts_available_to_later_planning() -> None:
+    class TwoSourcePerception:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, session, *, request, plan, task_run_id):
+            del session, plan, task_run_id
+            self.calls += 1
+            return Percept(
+                percept_id=f"percept:test:{self.calls}",
+                request_id=request.request_id,
+                evidence_handles=[f"evidence-{self.calls}"],
+            )
+
+    class TwoSourcePlanner:
+        async def next_action(self, frame: InvestigationFrame):
+            if frame.iteration <= 2:
+                return PerceptionAction(
+                    request=PerceptionRequest(
+                        request_id=f"test:{frame.iteration}",
+                        operation=PerceptionOperation.INSPECT,
+                        target=PerceptionTarget(object_id=frame.state.targets[0]),
+                    )
+                )
+            assert [item.evidence_handles for item in frame.recent_percepts] == [
+                ["evidence-1"],
+                ["evidence-2"],
+            ]
+            return StopAction(reason="sources_inspected")
+
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session,
+                case_id=case_id,
+                object_id=object_id,
+                need_id=need_id,
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory,
+            TwoSourcePlanner(),
+            perception_runtime=cast(PerceptionRuntime, TwoSourcePerception()),
+            stream_name=STREAM,
+            now=lambda: NOW,
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.stop_reason == "sources_inspected"
+        async with factory() as session:
+            context = await get_task_context(session, run_id)
+            assert context.evidence_refs == ["evidence-1", "evidence-2"]
     finally:
         await engine.dispose()
 
@@ -676,6 +1059,109 @@ async def test_investigation_role_delegates_then_waits_for_child() -> None:
             "NeedContext",
         ]
         assert events[-2].payload_ref == "child-task:child-enrichment-1"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_completed_delegated_child_is_inspected_without_waiting_again() -> None:
+    engine, factory = await _database()
+    delegation = _DelegationPort(child_status=TaskRunStatus.COMPLETED)
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory,
+            _DelegateThenPatchPlanner(),
+            delegation_port=delegation,
+            stream_name=STREAM,
+            now=lambda: NOW,
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.COMPLETED
+        assert outcome.result.resolved_need_ids == [need_id]
+        async with factory() as session:
+            events = await list_task_events(session, run_id)
+        assert "EvidenceFound" in [event.event_type.value for event in events]
+        assert "NeedContext" not in [event.event_type.value for event in events]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_failed_delegated_child_returns_feedback_for_local_fallback() -> None:
+    engine, factory = await _database()
+    delegation = _DelegationPort(
+        child_status=TaskRunStatus.FAILED,
+        child_stop_reason="source_unavailable",
+    )
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory,
+            _DelegateFailureFallbackPlanner(),
+            delegation_port=delegation,
+            stream_name=STREAM,
+            now=lambda: NOW,
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.COMPLETED
+        assert outcome.result.resolved_need_ids == [need_id]
+        assert len(delegation.calls) == 1
+        async with factory() as session:
+            events = await list_task_events(session, run_id)
+        assert "EvidenceFound" in [event.event_type.value for event in events]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_repeated_failed_delegation_stops_with_bounded_reason() -> None:
+    engine, factory = await _database()
+    delegation = _DelegationPort(child_status=TaskRunStatus.BLOCKED)
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory,
+            _DelegatePlanner(),
+            delegation_port=delegation,
+            stream_name=STREAM,
+            now=lambda: NOW,
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.stop_reason == "delegated_enrichment_unavailable"
+        assert len(delegation.calls) == 3
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_missing_delegation_port_is_planner_feedback() -> None:
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory,
+            _NoDelegationPortPlanner(),
+            stream_name=STREAM,
+            now=lambda: NOW,
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.stop_reason == "no_permitted_enrichment_route"
+        assert outcome.result.iterations == 2
     finally:
         await engine.dispose()
 

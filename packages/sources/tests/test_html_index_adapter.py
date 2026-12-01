@@ -15,6 +15,7 @@ from packages.sources.contracts import (
     SourceRole,
     SourceState,
 )
+from packages.sources.errors import SourceAccessBlocked
 
 SOURCE = SourceDefinition(
     source_id="vendor-security-html",
@@ -125,6 +126,7 @@ async def test_html_index_query_enforces_allowed_host() -> None:
             trigger=AcquisitionTrigger.INVESTIGATION,
         )
         assert len(result) == 1
+        assert result[0].request_metadata["title"] == "Incident A"
         with pytest.raises(ValueError, match="allowed_hosts"):
             await adapter.query(
                 SOURCE,
@@ -132,6 +134,25 @@ async def test_html_index_query_enforces_allowed_host() -> None:
                 acquisition_run_id=str(uuid4()),
                 trigger=AcquisitionTrigger.INVESTIGATION,
             )
+
+
+@pytest.mark.asyncio
+async def test_html_index_rejects_cross_host_redirect_before_request() -> None:
+    requested: list[str] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(302, headers={"location": "https://evil.example/private"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        with pytest.raises(SourceAccessBlocked, match="allowed_hosts"):
+            await HTMLIndexAdapter(client).query(
+                SOURCE,
+                QuerySpec(filters={"url": "https://security.example.test/research/a"}),
+                acquisition_run_id=str(uuid4()),
+                trigger=AcquisitionTrigger.INVESTIGATION,
+            )
+    assert requested == ["https://security.example.test/research/a"]
 
 
 @pytest.mark.asyncio
@@ -176,3 +197,38 @@ async def test_html_index_can_fetch_configured_pdf_document() -> None:
         )
     assert envelope.media_type == "application/pdf"
     assert envelope.body == b"%PDF-1.7 fixture"
+
+
+@pytest.mark.asyncio
+async def test_html_fetch_replaces_discovery_title_with_article_metadata() -> None:
+    from packages.sources.contracts import DiscoveredRef
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                text=(
+                    "<h1>Original research title</h1>"
+                    '<meta property="article:published_time" content="2025-05-14T09:00:00Z">'
+                ),
+                headers={
+                    "content-type": "text/html",
+                    "last-modified": "Thu, 15 Oct 2026 00:00:00 GMT",
+                },
+            )
+        )
+    ) as client:
+        result = await HTMLIndexAdapter(client).fetch(
+            SOURCE,
+            DiscoveredRef(
+                external_object_id="old-article",
+                canonical_url="https://security.example.test/research/2026-10-15",
+                locator={"title": "Read more Marketing category"},
+            ),
+            acquisition_run_id=str(uuid4()),
+            trigger=AcquisitionTrigger.SCHEDULED,
+        )
+    assert result.request_metadata["title"] == "Original research title"
+    assert result.request_metadata["discovery_title"] == "Read more Marketing category"
+    assert result.request_metadata["title_origin"] == "html:h1"
+    assert result.published_at == datetime(2025, 5, 14, 9, tzinfo=UTC)

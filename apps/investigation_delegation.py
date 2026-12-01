@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from packages.enrichment.runtime.tasks import build_vulnerability_enrichment_contract
 from packages.intelligence.knowledge.vocabulary import EnrichmentDimension
+from packages.intelligence.storage.knowledge_models import ObjectModel
 from packages.investigation.runtime.contracts import (
     DelegationResult,
     EnrichmentDelegationRequest,
@@ -78,6 +79,13 @@ class EnrichmentDelegationAdapter:
                 raise ValueError(
                     "delegated enrichment target must be present in parent ContextManifest"
                 )
+            target = await session.get(ObjectModel, request.target_object_id)
+            if (
+                target is None
+                or target.object_type != "Vulnerability"
+                or target.canonical_key.upper() != f"cve:{request.cve_id}".upper()
+            ):
+                raise ValueError("delegated enrichment requires the bound Vulnerability CVE")
             if not set(self._policy.capability_scope) <= set(parent_envelope.capability_scope):
                 raise ValueError("delegated capability scope exceeds parent execution scope")
             if not set(self._policy.identity_scope) <= set(parent_envelope.identity_scope):
@@ -136,7 +144,17 @@ class EnrichmentDelegationAdapter:
                 if stored_contract != child_contract:
                     raise ValueError("delegated child contract changed on replay")
                 stored_context = await get_task_context(session, child_run_id)
-                if stored_context != expected_context:
+                # A child keeps its original world snapshot while the parent and child
+                # contexts can advance independently after the first delegation.
+                stable_fields = (
+                    "context_id", "parent_context_id", "task_contract_ref", "role_ref",
+                    "case_ref", "investigation_state_ref", "object_refs",
+                    "policy_context_ref", "capability_envelope_ref", "budget_ref",
+                )
+                if any(
+                    getattr(stored_context, field) != getattr(expected_context, field)
+                    for field in stable_fields
+                ):
                     raise ValueError("delegated child context changed on replay")
             await self._budget.create_account(
                 session,
@@ -190,6 +208,8 @@ class EnrichmentDelegationAdapter:
             child_run_id=child_run_id,
             child_context_ref=f"{child_context_id}@1",
             child_execution_ref=child_execution_id,
+            child_status=child_run.status,
+            child_stop_reason=child_run.stop_reason,
         )
 
 

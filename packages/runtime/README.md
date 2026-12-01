@@ -6,11 +6,13 @@
 
 `capability/` defines provider-neutral ToolImplementation, CapabilityContract, CapabilityBinding, CapabilityCard/SchemaView, requests, invocation plans/results and EphemeralObservation. Capability visibility is distinct from invocation authorization: a tool can be discoverable for planning while a concrete resource/action invocation is denied later.
 
-`CapabilityRegistry` resolves healthy bindings and detects native schema drift. `CapabilityBroker` revalidates TaskContract/ExecutionEnvelope ceilings, invokes the Policy engine, reserves/commits budget, maps canonical arguments to the selected implementation, bounds timeout by the absolute execution deadline and persists `capability_invocations`. Tool output becomes an EphemeralObservation; it does not enter Evidence/Knowledge automatically. Provider SDK schemas stay behind binding/executor adapters.
+`CapabilityRegistry` resolves healthy bindings and detects native schema drift. `CapabilityBroker` revalidates TaskContract/ExecutionEnvelope ceilings and Case identity, invokes the Policy engine, reserves/commits budget, maps canonical arguments to the selected implementation, bounds timeout by the absolute execution deadline and persists `capability_invocations`. Tool output becomes an EphemeralObservation; it does not enter Evidence/Knowledge automatically. Provider SDK schemas stay behind binding/executor adapters. Production bindings cover NVD, registered public HTML and exact GitHub development records for configured repositories; their composition lives in `apps/nvd_observation.py`, `apps/registered_source_observation.py` and `apps/github_investigation_observation.py`. Raw responses are promoted only through the separate EvidenceIngress gate.
 
 ## Budget and execution
 
 `budget/` owns durable account/reservation state with parent-child ceiling propagation and idempotent reserve/commit/release. `execution/` owns durable ExecutionEnvelope lifecycle and bounded-loop stop semantics. Runtime migration `0017` persists budget/capability audit; `0019` persists execution and sandbox audit state.
+
+`execution/recovery.py` closes a lost Role dispatch gap by reconciling queued TaskRuns with their ExecutionEnvelope deadlines. It emits a durable recovery TaskEvent after five minutes only when no original/recovery dispatch is pending or recently delivered. Expired queued runs become `timed_out`; missing or invalid envelopes become `blocked`. It also closes stale `running` episodes of the three canonical Roles after their recorded execution deadline, including synchronous DecisionRole requests whose process died before writing a terminal result. Runs with no valid active execution record stay visible for operator audit. The worker's atomic queued-run claim still prevents duplicate execution if an earlier Celery message arrives late.
 
 `artifacts/` owns execution-produced runtime blobs and metadata. Runtime artifacts remain distinct from Evidence: a tool/sandbox output can be replayable and inspectable without acquiring factual authority. The service binds blobs to ExecutionRun + producer/logical-name/trust metadata, uses deterministic content-addressed identity and hash-verifies every read. Promotion into Evidence is an explicit higher-level operation through `apps.observation_promotion`; see `artifacts/README.md` for the owner contract.
 
@@ -22,7 +24,7 @@
 
 Prompt/Role text cannot bypass PolicyDecision. Side-effect commit, credential issuance, network egress, sandbox selection and child execution remain explicit decision points.
 
-`TASK_ADMISSION` is evaluated after a domain compiler has produced a prospective TaskContract but before any TaskRun exists; its PolicyRequest therefore uses `intent_ref` plus the prospective contract coordinates rather than inventing a fake run ID. `WATCH_RESUME` is enforced before a relevant world change can create a fresh WATCH TaskRun. The production runtime policy catalog is loaded from `config/runtime-policy.json`; policy revision must match the TaskContract revision, implicit deny remains the default for unmatched decision points, and unmet obligations prevent TaskRun creation. Capability visibility/invocation policies still require a production Capability catalog before active external observation can be enabled in the worker-side Investigation composition.
+`TASK_ADMISSION` is evaluated after a domain compiler has produced a prospective TaskContract but before any TaskRun exists; its PolicyRequest therefore uses `intent_ref` plus the prospective contract coordinates rather than inventing a fake run ID. `WATCH_RESUME` is enforced before a relevant world change can create a fresh WATCH TaskRun. The production runtime policy catalog is loaded from `config/runtime-policy.json`; policy revision must match the TaskContract revision, implicit deny remains the default for unmatched decision points, and unmet obligations prevent TaskRun creation. Configured NVD, registered-source and GitHub bindings have scoped visibility, invocation and promotion rules. Unmatched actions remain denied.
 
 ## Sandbox
 
@@ -30,7 +32,7 @@ Prompt/Role text cannot bypass PolicyDecision. Side-effect commit, credential is
 
 `SandboxBroker` enforces profile selection, PolicyDecision, network/credential grants, ExecutionEnvelope deadlines, ArtifactRef-only ingress/egress, operation replay and teardown while persisting sandbox instance/execution audit. Backend implementations remain behind the `SandboxBackend` protocol.
 
-Current host probe finds Docker and `/dev/kvm`; OpenShell and Firecracker binaries are not installed. Process/container profiles therefore remain unavailable through production substrate detection until an OpenShell backend is installed/configured. `microvm_untrusted` remains fail-closed unless Firecracker plus KVM are available; it is never downgraded to an OCI container.
+Production substrate availability is detected on the deployment host. An adapter contract or mocked backend test does not certify a real isolation boundary. Process/container profiles remain unavailable until the required OpenShell backend is installed/configured and verified. `microvm_untrusted` remains fail-closed unless Firecracker plus KVM are available; it is never downgraded to an OCI container.
 
 ## Current boundary
 
@@ -40,7 +42,15 @@ Capability/Policy/Budget/Execution/Sandbox control-plane contracts and durable a
 
 TD2 的 capability stack 已有具体实现：`CapabilityRegistry.visible_capabilities/schema_view/resolve_binding` 负责 discovery/binding；`CapabilityBroker.invoke` 做 invocation-time validation、Policy、Budget 与 executor 调用；`BudgetGovernor` 持有 durable reserve/commit/release；`ExecutionRunService` 持有 ExecutionEnvelope lifecycle；`SandboxBroker` 持有 sandbox create/exec/export/destroy 语义；`RetrievalInvocationService` 持有 Product retrieval request/result/reuse 的 operational record。Identity/network/audit 当前作为 ExecutionEnvelope、Policy、Sandbox 和 owner-local audit state 存在，没有为了目录图额外造空 package。
 
-现在最大的 gap 是 production composition 而不是 contract shape。`apps.investigation_runtime` 当前只开放 local Perception 与 delegation，没有把真实 search/browser/repository/asset capability catalog 接进 active Role。后续应该通过现有 Registry/Binding/Broker 接入这些 executor；直接让 InvestigationRole 调 provider 虽然 demo 更快，但会破坏 TD2 的控制面边界。
+Production composition wires NVD, registered public HTML and configured GitHub development records through the same control plane. General search/browser, arbitrary repository/asset actions and real sandbox acceptance remain open; see the Wiki acceptance register.
+
+## Read-only orchestration seam
+
+`read.py` exposes copies of budget limits and counts of logical model requests scoped
+to a task and purpose. Investigation uses these values to preserve its iteration
+window across resumes; it does not import runtime ORM rows or write budget/model
+state. Accounting and mutation remain owned by the budget governor and model recorder.
+The architecture gate permits this explicit read seam, not arbitrary runtime storage.
 
 ## Dependency boundary
 

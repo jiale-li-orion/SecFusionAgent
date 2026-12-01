@@ -80,7 +80,7 @@ The subpackages keep lifecycle-specific storage out of the generic Knowledge mod
 - `promotion/` — explicit hot/source state → durable Evidence/Knowledge promotion;
 - `structured/` — GitHub `Repo / Issue / PullRequest / Commit / Release` mapping and graph relations;
 - `documents/` — managed document identity, revision, parser output, chunks, and InsightCandidate state;
-- `retrieval/` — PostgreSQL lexical/dense index build/read contracts plus reference-preserving Knowledge/Evidence context reads used by M4 Perception; `by_chunk_refs` can deterministically re-read an already-selected ordered chunk set at exact DocumentRevision identity, while runtime reuse policy/provenance stays outside the information plane; retrieval returns candidates/refs and never grants factual authority by itself;
+- `retrieval/` — PostgreSQL lexical/dense index build/read contracts plus reference-preserving Knowledge/Evidence context reads used by M4 Perception; `search_compact_name` is a bounded fallback for Latin names written with or without internal spaces, and `by_chunk_refs` can re-read an ordered chunk set at exact DocumentRevision identity. Runtime reuse/provenance stays outside the information plane; retrieved candidates never gain factual authority by themselves;
 - `incident/` — Redis signal/candidate correlation plus durable Incident revisions/timeline/source links after promotion; each source stream arrives with one primary role/path, while promotion and later material updates change Incident state rather than mutating the source definition;
 - `assets/` — provider-neutral time-bounded `AssetObservation` normalization;
 - `projections/` — materialized current views over durable state.
@@ -89,15 +89,89 @@ The subpackages keep lifecycle-specific storage out of the generic Knowledge mod
 
 Incident signal input follows the single-valued `source_role` / `retention_mode` contract from `packages.sources`. An `incident_signal` stream creates short-lived signal/candidate state; promotion fixes supporting evidence into durable `SecurityIncident` state. Later material signals append revision/timeline/source-link/evidence records, while exact duplicate input remains replay. Forensic/authority/primary documents on `durable_managed` enter through Managed Content + EvidenceIngress before Incident enrichment consumes them.
 
+`incident/relevance.py` supplies a conservative headline screen for the two broad news feeds before candidate correlation and for the Product candidate watch read of older Redis entries. Curated specialist feeds retain their normal collection path. This gate reduces general market-news contamination but does not decide whether a selected candidate is independently corroborated or promotable; the promotion policy remains the authority for durable Incident state.
+
 `source_family` and `upstream_source` are retained so republication does not inflate independent corroboration. Incident persistence never upgrades secondary media authority merely because a signal is promoted.
 
 ## Managed document lifecycle
 
 A managed document keeps provider/source revision identity separately from parsed/indexed state. Parsers support the media types explicitly registered by the collection runtime. A new parser or media type must be wired in both the parser layer and runtime ownership tests; recognizing a MIME type in a source definition without a parser owner is invalid.
 
+HTML parser v3 prefers known article body containers (`.entry-content`, `.post-content`, then `main` / `[role=main]`) before generic `article` cards. Some research sites wrap the real body in `.post-content` while their only `<article>` elements are related-post previews. A parser upgrade creates a new immutable DocumentRevision keyed by Observation and parser name/version even when the source bytes have not changed. The original Observation/Artifact and earlier parsed revisions remain intact; retrieval selects the latest parsed revision for current document reads.
+
 Document indexing produces lexical state first. Dense embedding and semantic extraction are optional runtime continuations when model configuration exists; lack of model credentials does not invalidate the lexical document path.
 
 `retrieval/context.py`, `operators.py`, and `validation.py` form the current M3→M4 read seam. They resolve current Knowledge/Evidence references and validate world revision/freshness for Investigation context. They intentionally remain below Investigation policy: deciding which evidence need to pursue, whether to perform external observation, and how to integrate a Percept belongs to `packages.investigation`.
+
+## Personalized activity feeds
+
+`feed/` owns deterministic activity eligibility, topic matching, ranking, stable content identity and durable item feedback. Repository/product/package identity rows are follow targets, not updates. Pull requests and commits require explicit security text and an accepted, evidence-backed security relationship; release rows require security or documented major/breaking change content. Title/body fields are the topic-matching boundary; opaque metadata is excluded. Only content-bearing activity types enter the stream; extracted controls, attack concepts and placeholder vulnerability identities stay in Knowledge. Generic home, index and dashboard documents are excluded using source URL structure. No extra model calls are made.
+
+Application composition reads current accepted Knowledge and source previews for `/intelligence/feed`. Following is chronological among explicit topics/objects and their evidenced relationships; recommendations prioritize security and relevance and can include other eligible material. The default window is 30 days using the source update/publication time of current meaningful content or security-relation evidence, falling back to observed time; `window=all` includes older content. Cursor pages carry an observation cutoff, Knowledge revision and deterministic rank key. Current projections are read views, so this is not a historical Knowledge replay contract. Items derive their IDs from full meaningful title/body content and canonical security-relation counterparts (with object identity for title-only items), excluding collection metadata/revisions; identical content merges its evidence references across sources.
+
+Activity feedback is principal + activity ID, independently upserted in `intelligence_activity_feedback` (migration 0035). It never changes follow preferences or legacy object feedback. Existing `/recommendations` endpoints retain compatibility semantics; legacy object-level ignores still filter the new feed. These read views currently assemble all eligible current records before ranking; there is no 128-candidate truncation, but large corpora may need a separately benchmarked projection/index implementation.
+
+## Retained document quality maintenance
+
+`documents/quality.py` owns deterministic material acceptance. Rejected delivery templates remain
+Evidence but do not create new chunks or indexing requests. Indexing, generic semantic extraction,
+and normative extraction also check historical chunks before model/provider work.
+
+`DocumentQualityMaintenance` audits retained documents without writes and can explicitly replay
+verified original Observation envelopes through the current managed parser. A reparse creates a
+new parser-version revision when needed; an already-current revision is an idempotent replay.
+Observation identity, original bytes, old revisions, and old chunks remain intact. New usable
+revisions emit ordinary indexing outbox events, which configured workers can subsequently consume.
+
+From the repository root:
+
+```bash
+.venv/bin/python -m scripts.audit_document_quality --limit 20
+.venv/bin/python -m scripts.audit_document_quality --document-id DOCUMENT_ID --reparse
+```
+
+The default is read-only. `--document-id` is repeatable, and `--limit` must be 1–100. Output contains
+quality statuses, publication-date coverage, and identities rather than article bodies. Reparse
+reads retained artifacts, verifies their hashes through `ObservationEnvelopeLoader`, and never
+refetches external sources. Missing/corrupt artifacts are reported by audit and not reparsed.
+
+## Public corpus and curated events
+
+`incident/curation.py` owns explicit analyst-pinned historical editions. Every
+node pins a retained public document revision and an exact supporting passage.
+Publication/observation time bases must equal retained timestamps; reported dates
+remain analyst-reviewed source assertions. `created_at` and `observed_at` are never
+backdated. Stable edition/node IDs, a transaction and PostgreSQL advisory lock make
+replays idempotent; changed content under the same edition key is rejected.
+
+`scripts/import_curated_incidents.py <local-manifest.json>` imports 1–50 reviewed
+editions. Real manifests and downloaded evidence remain outside version control.
+Tool/research milestones have explicit display kinds and do not assert that an
+attack occurred. Optional editorial focus and analysis are separate from factual
+summaries. Public list/detail/world projections recheck curated source/artifact
+rights and omit internal supporting-passage maps from transport.
+
+`scripts/expand_material_library.py --source-id arxiv-ai-security --limit 300`
+performs bounded corpus backfill through existing adapters and managed ingestion,
+skipping existing document identities without moving scheduled cursors. HTML
+sources also accept explicitly scoped `--url` entries. No model is called. Each
+run retains acquisition provenance and reports additions, skips and failures;
+raw document counts are not interchangeable with usable public library totals.
+HTML parser v7 prefers explicit blog-body containers and stops at their boundary,
+preventing adjacent comments and navigation from becoming publisher evidence.
+
+Operator backfills carry `execution_driver=operator` and own their lifecycle;
+stale Celery recovery does not requeue them. `--max-seconds` (default 600) limits
+work per source between fetches. Interruptions preserve completed evidence and
+record an incomplete terminal run. Failed/partial batches use `internal_error`
+with per-item counts, rather than inventing an acquisition state. Public corpus
+quality v2 excludes known CrowdStrike category indexes as article material.
+
+PDF parser v3 repairs UTF-16 surrogate pairs emitted by PDF character maps before
+chunking/persistence. Valid non-BMP characters remain intact, isolated surrogate
+units become replacement characters, and the retained raw PDF is unchanged. This
+prevents a single encoding defect from permanently failing a scheduled PDF batch;
+parser-versioned replay remains available for older revisions.
 
 ## Current projections
 
@@ -108,6 +182,8 @@ Document indexing produces lexical state first. Dense embedding and semantic ext
 TD1 的 M2/M3 information plane 在实现里保持四层分离：`Observation/EvidenceArtifact` 记录“外部实际观察到了什么”；canonical object/claim/relation 记录经 gate 接受的结构化 Knowledge；document/incident/asset 等 workload-specific state 保留各自生命周期；current projection 只负责加速读取。下游 M4/M6 使用的 `evidence:<link_id>` 由 `EvidenceAttachmentService` 绑定到 Observation/Artifact/locator，前端和 Agent 都不能靠一段自然语言把结果升级成事实。
 
 HTTP vulnerability read、Product Intelligence 与 M4 Perception 都复用 `knowledge.read` / retrieval seam，而不是各自直查表。这保证用户看到的 current view 与 Agent 看到的 accepted/superseded/evidence 语义一致。当前唯一刻意未补齐的是 historical Knowledge read：M7 replay 在 pinned revision 不可精确读取时 fail closed，直到 M1–M3 提供 versioned historical reader。
+
+当前 Knowledge read 会批量装载关系目标、外部标识符、证据链接和 Observation。单个 CVE 的查询次数不会随着 claim/relation 数量线性增长；大对象的问答上下文仍保留完整的证据引用与原有排序语义。
 
 ## Artifact storage
 

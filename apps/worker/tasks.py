@@ -1,12 +1,18 @@
 import asyncio
+import logging
+from math import ceil
 from pathlib import Path
 
 import httpx
 from sqlalchemy import select
 
+from apps.application.commands.finalize_investigation import (
+    FinalizationBusyError,
+    FinalizeInvestigationUseCase,
+)
 from apps.enrichment_runtime import create_configured_enrichment_runtime
 from apps.investigation_runtime import create_configured_investigation_runtime
-from apps.model_runtime import record_model_provider
+from apps.model_runtime import create_recorded_model_provider, record_model_provider
 from apps.runtime_artifacts import create_runtime_artifact_service
 from apps.task_admission import create_task_contract_service
 from apps.watch_runtime import RuntimeWatchWakeAdmission
@@ -16,6 +22,7 @@ from packages.enrichment.providers.factory import create_configured_ai_provider
 from packages.enrichment.runtime.state_models import EnrichmentAttemptModel
 from packages.enrichment.runtime.tasks import ensure_background_vulnerability_enrichment_run
 from packages.enrichment.semantic.documents import DocumentSemanticService
+from packages.intelligence.documents.quality import DocumentMaterialRejectedError
 from packages.intelligence.projections.service import CurrentProjectionService
 from packages.intelligence.retrieval.indexing import DocumentIndexService
 from packages.intelligence.storage.document_models import DocumentRevisionModel
@@ -33,6 +40,8 @@ from packages.sources.registry.loader import load_source_definitions
 from packages.task_runtime.contracts.models import TERMINAL_TASK_RUN_STATUSES, TaskRunStatus
 from packages.task_runtime.scheduler import QueuedRoleExecutor
 from packages.task_runtime.storage.service import get_task_run
+
+logger = logging.getLogger(__name__)
 
 
 @celery_app.task(name="secfusion.collection.run")
@@ -65,7 +74,12 @@ def index_document_revision(payload: dict[str, object]) -> int:
     return asyncio.run(_index_document_revision(payload))
 
 
-@celery_app.task(name="secfusion.investigation.run")
+@celery_app.task(
+    name="secfusion.investigation.run",
+    autoretry_for=(FinalizationBusyError,),
+    default_retry_delay=5,
+    retry_kwargs={"max_retries": ceil((get_settings().model_timeout_seconds + 30) / 5) + 2},
+)
 def run_investigation(run_id: str) -> str:
     return asyncio.run(_run_investigation(run_id))
 
@@ -76,6 +90,7 @@ async def _run_investigation(run_id: str) -> str:
     factory = create_session_factory(engine)
     execution_service = ExecutionRunService()
     try:
+
         async def execute_role(claimed_run_id: str) -> object:
             async with factory() as session, session.begin():
                 claimed = await get_task_run(session, claimed_run_id)
@@ -123,6 +138,17 @@ async def _run_investigation(run_id: str) -> str:
             {"InvestigationRole": execute_role},
             stream_name=settings.task_event_stream_name,
         ).execute(run_id)
+        if result.final_status in {TaskRunStatus.COMPLETED, TaskRunStatus.BLOCKED}:
+            async with httpx.AsyncClient(timeout=settings.model_timeout_seconds) as client:
+                artifacts = await create_runtime_artifact_service(settings)
+                provider = create_recorded_model_provider(
+                    settings,
+                    factory,
+                    client,
+                    artifact_service=artifacts,
+                )
+                if provider is not None:
+                    await FinalizeInvestigationUseCase(factory, settings, provider).execute(run_id)
         return result.final_status.value
     finally:
         await engine.dispose()
@@ -221,12 +247,13 @@ async def _rebuild_knowledge_projections(payload: dict[str, object]) -> int:
                     relation_ids=normalized_relation_ids,
                 ),
             )
-            for impact in impacts:
-                await watch_wake.spawn_for_world_change(
-                    session,
-                    impact=impact,
-                    trigger_ref=f"knowledge-revision:{revision}",
-                )
+            if settings.background_llm_enabled:
+                for impact in impacts:
+                    await watch_wake.spawn_for_world_change(
+                        session,
+                        impact=impact,
+                        trigger_ref=f"knowledge-revision:{revision}",
+                    )
         return changed
     finally:
         await engine.dispose()
@@ -294,7 +321,13 @@ async def _index_document_revision(payload: dict[str, object]) -> int:
             lexical = await DocumentIndexService().build_lexical_index(
                 session, document_revision_id=document_revision_id
             )
-        if not settings.model_base_url:
+        if not settings.background_llm_enabled or not settings.model_base_url:
+            if not settings.background_llm_enabled:
+                logger.info(
+                    "document_model_stages_paused document_revision_id=%s lexical_chunks=%s",
+                    document_revision_id,
+                    len(lexical.indexed_chunk_ids),
+                )
             return len(lexical.indexed_chunk_ids)
 
         async with httpx.AsyncClient(timeout=settings.model_timeout_seconds) as client:
@@ -359,6 +392,12 @@ async def _index_document_revision(payload: dict[str, object]) -> int:
                             inferred=inferred,
                         )
         return len(lexical.indexed_chunk_ids)
+    except DocumentMaterialRejectedError:
+        logger.info(
+            "document_index_skipped document_revision_id=%s reason=material_quality_rejected",
+            document_revision_id,
+        )
+        return 0
     finally:
         await engine.dispose()
 

@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, JsonValue
 
+from packages.reasoning.report_layout import ReportLayout
+
 InvestigationOriginScope = Literal["product", "benchmark", "system", "unknown"]
 
 
@@ -46,6 +48,11 @@ class DecisionCitationView(BaseModel):
     locator: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class DecisionReportParagraphView(BaseModel):
+    text: str
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
 class DecisionView(BaseModel):
     decision_id: str
     case_revision: int
@@ -55,6 +62,9 @@ class DecisionView(BaseModel):
     unknowns: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
     answer: dict[str, JsonValue] = Field(default_factory=dict)
+    report_summary: DecisionReportParagraphView | None = None
+    report_paragraphs: list[DecisionReportParagraphView] = Field(default_factory=list)
+    report_layout: ReportLayout | None = None
     stop_reason: str
     created_at: datetime
 
@@ -62,6 +72,7 @@ class DecisionView(BaseModel):
 class InvestigationView(BaseModel):
     case_id: str
     continuation_session_id: str | None = None
+    case_lifecycle: str | None = None
     origin_scope: InvestigationOriginScope = "unknown"
     can_cancel: bool = False
     revision: int

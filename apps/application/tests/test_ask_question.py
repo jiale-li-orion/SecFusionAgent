@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -9,13 +9,27 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from apps.application.commands.ask_question import AskQuestionCommand, AskQuestionUseCase
 from apps.application.errors import LifecycleConflictError, PermissionDeniedError
+from apps.application.queries.agents import get_agent_task_detail
 from apps.application.queries.decisions import DecisionQueries
 from apps.application.question_facts import render_relation_fact
+from apps.application.question_intent import (
+    QueryIntent,
+    infer_question_route,
+    is_general_methodology_question,
+    lexical_queries,
+    needs_semantic_query,
+    unbound_target_message,
+)
 from apps.application.question_sessions import QuestionSessionModel, QuestionSessionTurnModel
 from apps.evaluation_runtime import load_product_question_session_trace
 from apps.runtime_models import register_runtime_models
 from packages.intelligence.retrieval.contracts import CandidateKind, RetrievedCandidate
 from packages.intelligence.retrieval.operators import LexicalRetrievalOperator
+from packages.intelligence.storage.document_models import (
+    DocumentChunkModel,
+    DocumentModel,
+    DocumentRevisionModel,
+)
 from packages.intelligence.storage.evidence_models import ObservationModel
 from packages.intelligence.storage.knowledge_models import (
     ClaimModel,
@@ -33,12 +47,18 @@ from packages.investigation.state.contracts import (
 )
 from packages.investigation.state.service import InvestigationStateService
 from packages.investigation.storage.models import EvidenceNeedModel, InvestigationCaseModel
-from packages.reasoning.decision import ConclusionType, DecisionConclusion
+from packages.reasoning.decision import (
+    ConclusionType,
+    DecisionConclusion,
+    DecisionReportParagraph,
+)
 from packages.reasoning.model import (
     ContinuationProposal,
     DecisionPlannerResponse,
     FinalDecisionProposal,
+    InvestigationReportResponse,
 )
+from packages.runtime.model.service import RecordedModelProvider
 from packages.runtime.retrieval.storage import RetrievalInvocationModel
 from packages.runtime.storage.models import ExecutionRunModel
 from packages.shared.config import get_settings
@@ -94,9 +114,9 @@ class _Provider:
         self.requests: list[StructuredModelRequest] = []
 
     async def generate_structured(self, request, response_model):
-        assert response_model is DecisionPlannerResponse
+        assert response_model in {DecisionPlannerResponse, InvestigationReportResponse}
         self.requests.append(request)
-        return self.response
+        return response_model.model_validate(self.response.model_dump())
 
 
 class _FailingProvider:
@@ -338,12 +358,14 @@ def _use_case(
     provider,
     *,
     retrieval: LexicalRetrievalOperator | None = None,
+    query_planner_provider=None,
 ) -> AskQuestionUseCase:
     settings = get_settings()
     return AskQuestionUseCase(
         policy_path=settings.runtime_policy_path,
         task_event_stream_name=settings.task_event_stream_name,
         model_provider=provider,
+        query_planner_provider=query_planner_provider,
         retrieval=retrieval,
     )
 
@@ -355,6 +377,7 @@ async def _complete_investigation_episode(factory, case_id: str) -> None:
             select(TaskRunModel).where(
                 TaskRunModel.case_id == case_id,
                 TaskRunModel.role_id == "InvestigationRole",
+                TaskRunModel.status == TaskRunStatus.QUEUED.value,
             )
         )
         assert run is not None and run.status == TaskRunStatus.QUEUED.value
@@ -417,6 +440,12 @@ async def test_lookup_question_runs_read_only_decision_without_durable_case() ->
                     )
                 ],
                 answer_payload={"cvss_score": 9.8},
+                report_paragraphs=[
+                    DecisionReportParagraph(
+                        text=f"The confirmed CVSS score for {CVE} is 9.8.",
+                        evidence_refs=[f"evidence:{EVIDENCE_ID}"],
+                    )
+                ],
                 stop_reason="evidence_sufficient",
             )
         )
@@ -439,9 +468,11 @@ async def test_lookup_question_runs_read_only_decision_without_durable_case() ->
             assert result.decision.answer == {"cvss_score": 9.8}
             assert result.decision.citations[0].evidence_ref == f"evidence:{EVIDENCE_ID}"
             assert result.decision.citations[0].locator == {"field": "cvss_score"}
+            assert result.decision.report_paragraphs[0].text.endswith("9.8.")
             reread = await DecisionQueries().get(session, result.decision.decision_id)
             assert reread.decision_id == result.decision.decision_id
             assert reread.answer == {"cvss_score": 9.8}
+            assert reread.report_paragraphs[0].evidence_refs == [f"evidence:{EVIDENCE_ID}"]
 
         async with factory() as session:
             assert int(
@@ -463,12 +494,123 @@ async def test_lookup_question_runs_read_only_decision_without_durable_case() ->
         assert metadata["execution_id"]
         assert metadata["case_id"] is None
         assert metadata["product_request_id"] == "question-direct-1"
+        assert metadata["prompt_revision"] == "decision-model-v9"
     finally:
         await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_retrieve_session_rejects_stale_live_case_world() -> None:
+async def test_lookup_replaces_unsupported_model_fact_with_validated_boundary() -> None:
+    engine, factory = await _factory()
+    provider = _Provider(DecisionPlannerResponse(action=FinalDecisionProposal(
+        conclusions=[DecisionConclusion(
+            statement="An unsupported reformulation of the vulnerability fact.",
+            type=ConclusionType.FACT,
+            evidence_refs=[f"evidence:{EVIDENCE_ID}"],
+        )],
+        stop_reason="evidence_sufficient",
+    )))
+    try:
+        async with factory() as session:
+            result = await _use_case(provider).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="question-invalid-decision",
+                question=f"What is the CVSS score for {CVE}?", cve_id=CVE,
+            ))
+            assert result.decision is not None
+            assert result.decision.stop_reason == "evidence_validation_failed"
+            assert result.decision.conclusions == []
+            assert result.decision.citations == []
+            assert result.decision.report_paragraphs
+        async with factory() as session:
+            run = await session.scalar(select(TaskRunModel))
+            assert run is not None and run.status == "completed"
+            assert run.stop_reason == "evidence_validation_failed"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_lookup_idempotency_replays_decision_without_second_model_call() -> None:
+    engine, factory = await _factory()
+    provider = _Provider(
+        DecisionPlannerResponse(
+            action=FinalDecisionProposal(
+                conclusions=[DecisionConclusion(
+                    statement=PROPOSITION,
+                    type=ConclusionType.FACT,
+                    evidence_refs=[f"evidence:{EVIDENCE_ID}"],
+                )],
+                answer_payload={"cvss_score": 9.8},
+                stop_reason="evidence_sufficient",
+            )
+        )
+    )
+    try:
+        async with factory() as session:
+            command = AskQuestionCommand(
+                principal="user:test",
+                request_id="question-idempotent-1",
+                idempotency_key="same-question",
+                question=f"What is the CVSS score for {CVE}?",
+                cve_id=CVE,
+                task_kind=TaskKind.LOOKUP,
+            )
+            first = await _use_case(provider).execute(session, command)
+        async with factory() as session:
+            second = await _use_case(provider).execute(
+                session, command.model_copy(update={"request_id": "question-idempotent-2"})
+            )
+            assert second == first
+            assert len(provider.requests) == 1
+            assert int(await session.scalar(
+                select(func.count()).select_from(TaskRunModel)
+            ) or 0) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pre_context_retrieval_failure_records_attempt_without_empty_session() -> None:
+    class TimedOutRetrieval(LexicalRetrievalOperator):
+        async def search(
+            self, session, *, query: str, limit: int = 20,
+            source_ids: Sequence[str] | None = None,
+        ) -> list[RetrievedCandidate]:
+            raise TimeoutError("fixture retrieval timeout")
+
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            with pytest.raises(TimeoutError):
+                await _use_case(_FailingProvider(), retrieval=TimedOutRetrieval()).execute(
+                    session,
+                    AskQuestionCommand(
+                        principal="user:test",
+                        request_id="pre-context-retrieval-failure",
+                        idempotency_key="retryable-retrieval-failure",
+                        question="Find evidence about this fix",
+                        cve_id=CVE,
+                        task_kind=TaskKind.RETRIEVE,
+                    ),
+                )
+        async with factory() as session:
+            attempt = await session.scalar(select(RetrievalInvocationModel))
+            assert attempt is not None
+            assert attempt.disposition == "failed"
+            assert attempt.failure_class == "TimeoutError"
+            assert attempt.result_refs == []
+            assert int(await session.scalar(
+                select(func.count()).select_from(QuestionSessionModel)
+            ) or 0) == 0
+            assert int(await session.scalar(
+                select(func.count()).select_from(TaskRunModel)
+            ) or 0) == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_retrieve_session_refreshes_stale_live_case_through_investigation() -> None:
     engine, factory = await _factory()
     provider = _Provider(
         DecisionPlannerResponse(
@@ -492,6 +634,7 @@ async def test_retrieve_session_rejects_stale_live_case_world() -> None:
                 ),
             )
         assert first.investigation is not None
+        await _complete_investigation_episode(factory, first.investigation.case_id)
 
         async with factory() as session, session.begin():
             session.add(
@@ -503,21 +646,21 @@ async def test_retrieve_session_rejects_stale_live_case_world() -> None:
             )
 
         async with factory() as session:
-            with pytest.raises(
-                LifecycleConflictError,
-                match="must be refreshed before retrieval follow-up",
-            ):
-                await _use_case(provider).execute(
-                    session,
-                    AskQuestionCommand(
-                        principal="user:test",
-                        request_id="question-case-retrieve-stale",
-                        session_id=first.session_id,
-                        question="Retrieve more evidence for the active investigation.",
-                        task_kind=TaskKind.RETRIEVE,
-                    ),
-                )
+            followup = await _use_case(provider).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="question-case-retrieve-stale",
+                    session_id=first.session_id,
+                    question="Retrieve more evidence for the active investigation.",
+                    task_kind=TaskKind.RETRIEVE,
+                ),
+            )
 
+        assert followup.mode == "accepted"
+        assert followup.turn_index == 2
+        assert followup.investigation is not None
+        assert followup.investigation.case_id == first.investigation.case_id
         assert provider.requests == []
         async with factory() as session:
             assert int(
@@ -526,11 +669,11 @@ async def test_retrieve_session_rejects_stale_live_case_world() -> None:
             ) == 0
             assert int(
                 await session.scalar(select(func.count()).select_from(TaskRunModel)) or 0
-            ) == 1
+            ) == 2
             assert int(
                 await session.scalar(select(func.count()).select_from(QuestionSessionTurnModel))
                 or 0
-            ) == 1
+            ) == 2
     finally:
         await engine.dispose()
 
@@ -919,6 +1062,122 @@ async def test_identical_retrieve_followup_reuses_prior_chunk_results() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", [
+    "same_source", "same_bound_source", "new_target", "missing", "stale", "ambiguous",
+])
+async def test_same_source_followup_recovers_cited_material_after_unbound_turn(boundary) -> None:
+    engine, factory = await _factory()
+    refs = ["document-chunk:followup-chunk@followup-r1", "document-chunk:other-chunk@other-r1"]
+
+    class FirstTurnRetrieval(LexicalRetrievalOperator):
+        calls = 0
+
+        async def search(self, session, *, query, limit=20, source_ids=None):
+            self.calls += 1
+            return await self.by_chunk_refs(session, refs=refs) if self.calls == 1 else []
+
+    retrieval = FirstTurnRetrieval()
+    cited = refs if boundary == "ambiguous" else refs[:1]
+    response = DecisionPlannerResponse(action=FinalDecisionProposal(
+        conclusions=[DecisionConclusion(
+            statement="The report does not establish the requested relation.",
+            type=ConclusionType.INFERENCE, evidence_refs=cited,
+        )], answer_payload={"analysis": "bounded source analysis"},
+        stop_reason="evidence_sufficient",
+    ))
+    try:
+        async with factory() as session, session.begin():
+            for prefix, object_id in [("followup", DOCUMENT_ID), ("other", PRODUCT_ID)]:
+                session.add(DocumentModel(
+                    document_id=f"{prefix}-document", object_id=object_id, source_id="vendor-test",
+                    external_object_id=prefix, canonical_url=f"https://vendor.example/{prefix}",
+                    created_at=NOW,
+                ))
+                session.add(DocumentRevisionModel(
+                    document_revision_id=f"{prefix}-r1", document_id=f"{prefix}-document",
+                    observation_id="question-observation", title="Research report",
+                    content_hash=prefix, parser_name=prefix, parser_version="1", created_at=NOW,
+                ))
+                session.add(DocumentChunkModel(
+                    chunk_id=f"{prefix}-chunk", document_revision_id=f"{prefix}-r1", ordinal=0,
+                    text="The report does not establish the requested relation.",
+                    locator={"section": "analysis"}, content_hash=prefix, chunker_version="1",
+                ))
+        async with factory() as session:
+            first = await _use_case(_Provider(response), retrieval=retrieval).execute(
+                session, AskQuestionCommand(principal="user:test", request_id="cited-first",
+                    question="请说明研究报告中的观点，并保留引用。"),  # noqa: RUF001
+            )
+        assert first.decision is not None and first.decision.stop_reason == "evidence_sufficient"
+        missing = _Provider(DecisionPlannerResponse(action=ContinuationProposal(
+            purpose="missing_source", proposition_or_question="Which report was referenced?",
+            reason="The current turn contains no source material.",
+        )))
+        async with factory() as session:
+            failed = await _use_case(missing, retrieval=retrieval).execute(
+                session, AskQuestionCommand(principal="user:test", request_id="cited-unbound",
+                    session_id=first.session_id, question="请补充说明。"),
+            )
+        assert failed.decision is not None
+        assert failed.decision.stop_reason == "no_bound_investigation_target"
+        async with factory() as session, session.begin():
+            if boundary == "missing":
+                chunk = await session.get(DocumentChunkModel, "followup-chunk")
+                await session.delete(chunk)
+            if boundary == "stale":
+                session.add(DocumentRevisionModel(
+                    document_revision_id="followup-r2", document_id="followup-document",
+                    observation_id="question-observation", title="Changed research report",
+                    content_hash="changed", parser_name="followup", parser_version="2",
+                    created_at=NOW + timedelta(seconds=1),
+                ))
+        provider = _Provider(response)
+        async with factory() as session:
+            third = await _use_case(provider, retrieval=retrieval).execute(
+                session, AskQuestionCommand(principal="user:test", request_id="cited-followup",
+                    session_id=first.session_id,
+                    object_id=OBJECT_ID if boundary == "new_target" else None,
+                    question=(
+                        "请继续分析这同一篇研究报告：区分其中观点和推断，"  # noqa: RUF001
+                        "并说明尚不能判断什么。请保留引用。"
+                    )),
+            )
+        assert third.session_id == first.session_id and third.turn_index == 3
+        assert third.decision is not None
+        if boundary == "same_bound_source":
+            async with factory() as session:
+                fourth = await _use_case(provider, retrieval=retrieval).execute(
+                    session, AskQuestionCommand(
+                        principal="user:test", request_id="cited-bound-followup",
+                        session_id=first.session_id, question="请继续说明这篇研究报告的判断边界。",
+                    ),
+                )
+            assert fourth.turn_index == 4 and fourth.decision is not None
+            assert fourth.decision.stop_reason == "evidence_sufficient"
+        if boundary in {"same_source", "same_bound_source"}:
+            assert third.decision.stop_reason == "evidence_sufficient"
+            state = provider.requests[0].data["investigation_state"]
+            assert isinstance(state, dict)
+            assert state["targets"] == [DOCUMENT_ID]
+            tentative = state["tentative"]
+            assert isinstance(tentative, list)
+            assert len(tentative) == 1 and isinstance(tentative[0], dict)
+            assert tentative[0]["evidence_refs"] == refs[:1]
+            assert retrieval.calls == 2
+            async with factory() as session:
+                invocation = await session.scalar(select(RetrievalInvocationModel).where(
+                    RetrievalInvocationModel.product_session_id == first.session_id,
+                    RetrievalInvocationModel.product_turn_index == 3,
+                ))
+                assert invocation is not None and invocation.result_refs == refs[:1]
+                assert invocation.operator == "document_chunk_refs"
+        else:
+            assert third.decision.stop_reason == "evidence_validation_failed"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_followup_question_carries_target_and_non_evidence_session_history() -> None:
     engine, factory = await _factory()
     first_provider = _Provider(
@@ -1078,6 +1337,213 @@ async def test_question_session_rejects_cross_principal_followup() -> None:
         await engine.dispose()
 
 
+def test_chat_intent_keeps_natural_question_and_extracts_stable_identifiers() -> None:
+    assert infer_question_route("你知道Huggingface事件吗", cve_id=None, object_id=None) == (
+        TaskKind.RETRIEVE, None,
+    )
+    assert lexical_queries("你知道Huggingface事件吗") == ["你知道Huggingface事件吗", "Huggingface"]
+    assert infer_question_route(f"{CVE} 影响哪个版本?", cve_id=None, object_id=None) == (
+        TaskKind.RETRIEVE, CVE,
+    )
+    assert "多个" in unbound_target_message("这件事是什么", ambiguous=True)
+    assert needs_semantic_query("比较两个事件的攻击入口")
+    assert not needs_semantic_query("你知道Huggingface事件吗")
+
+
+@pytest.mark.asyncio
+async def test_natural_chat_falls_back_to_named_term_and_escalates_with_trace() -> None:
+    class SelectiveRetrieval(_FixtureRetrieval):
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def search(self, session, *, query: str, limit: int = 20, source_ids=None):
+            self.queries.append(query)
+            return []
+
+        async def search_compact_name(self, session, *, query: str, limit: int = 20):
+            self.queries.append(f"compact:{query}")
+            return await super().search(session, query=query, limit=limit)
+
+    engine, factory = await _factory()
+    retrieval = SelectiveRetrieval()
+    provider = _Provider(DecisionPlannerResponse(action=ContinuationProposal(
+        proposition_or_question="Verify the event against a primary source",
+        purpose="verify_retrieved_document",
+        target_objects=[DOCUMENT_ID],
+        reason="the retrieved passage needs primary confirmation",
+    )))
+    try:
+        async with factory() as session:
+            result = await _use_case(provider, retrieval=retrieval).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test", request_id="natural-chat-fallback-1",
+                    question="你知道Huggingface事件吗",
+                ),
+            )
+        assert result.mode == "accepted"
+        assert result.investigation is not None
+        assert result.investigation.target_object_ids == [DOCUMENT_ID]
+        assert retrieval.queries == ["你知道Huggingface事件吗", "compact:Huggingface"]
+        async with factory() as session:
+            invocations = list(await session.scalars(select(RetrievalInvocationModel)))
+            assert len(invocations) == 2
+            turn = await session.scalar(select(QuestionSessionTurnModel))
+            assert turn is not None and turn.task_kind == "retrieve"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_natural_chat_without_any_target_returns_clear_unknown() -> None:
+    class NoResultsRetrieval(LexicalRetrievalOperator):
+        async def search(self, session, *, query: str, limit: int = 20, source_ids=None):
+            return []
+
+        async def search_compact_name(self, session, *, query: str, limit: int = 20):
+            return []
+
+    engine, factory = await _factory()
+    provider = _Provider(DecisionPlannerResponse(action=ContinuationProposal(
+        proposition_or_question="Find a source for the event",
+        purpose="find_missing_event",
+        target_objects=[],
+        reason="No bounded source is available",
+    )))
+    try:
+        async with factory() as session:
+            result = await _use_case(provider, retrieval=NoResultsRetrieval()).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test", request_id="natural-chat-empty-1",
+                    question="你知道不存在的事件吗",
+                ),
+            )
+        assert result.mode == "completed"
+        assert result.decision is not None
+        assert result.decision.answer == {"status": "insufficient_evidence"}
+        assert result.decision.report_paragraphs[0].evidence_refs == []
+        assert "没有找到可继续调查的对象" in result.decision.report_paragraphs[0].text
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_general_fix_verification_question_answers_method_without_target() -> None:
+    class UnexpectedRetrieval(LexicalRetrievalOperator):
+        async def search(self, session, *, query: str, limit: int = 20, source_ids=None):
+            raise AssertionError("general method question should not search for a case")
+
+    question = "评估一个漏洞是否已经修复时，应核对哪些版本、补丁和证据？"  # noqa: RUF001
+    assert is_general_methodology_question(question)
+    assert not is_general_methodology_question("如何验证 vLLM 0.9.0 的漏洞修复?")
+    assert not is_general_methodology_question("如何验证 CVE-2026-51515 的修复?")
+    provider = _Provider(DecisionPlannerResponse(action=FinalDecisionProposal(
+        conclusions=[DecisionConclusion(
+            statement="先确认受影响与已修复版本的准确范围。",
+            type=ConclusionType.RECOMMENDATION,
+        )],
+        answer_payload={"response_type": "methodology"},
+        report_paragraphs=[DecisionReportParagraph(
+            text="先对照原始公告确认受影响版本和修复版本, 再核对补丁是否进入对应分支。"
+        )],
+        stop_reason="methodology_guidance",
+    )))
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            result = await _use_case(provider, retrieval=UnexpectedRetrieval()).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test", request_id="general-fix-method-1", question=question,
+                ),
+            )
+        assert result.mode == "completed"
+        assert result.decision is not None
+        assert result.decision.answer == {"response_type": "methodology"}
+        assert "修复版本" in result.decision.report_paragraphs[0].text
+        assert result.decision.citations == []
+        assert provider.requests[0].data["methodology_mode"] is True
+        assert "without requesting a target" in provider.requests[0].system_instruction
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_complex_chat_compiles_model_query_intent_into_audited_retrievals() -> None:
+    class QueryPlanner:
+        name = "fixture-query-planner"
+        version = "v1"
+
+        def __init__(self) -> None:
+            self.requests: list[StructuredModelRequest] = []
+
+        async def generate_structured(self, request, response_model):
+            assert response_model is QueryIntent
+            self.requests.append(request)
+            return QueryIntent(
+                original_text=request.data["question"],
+                targets=["Hugging Face", "Bitget"],
+                comparison_dimensions=["attack entry"],
+                candidate_subquestions=["How did each incident begin?"],
+                search_phrases=["Hugging Face Incident", "Bitget Incident"],
+            )
+
+    class RecordingRetrieval(_FixtureRetrieval):
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def search(self, session, *, query: str, limit: int = 20, source_ids=None):
+            self.queries.append(query)
+            return await super().search(session, query=query, limit=limit, source_ids=source_ids)
+
+    engine, factory = await _factory()
+    planner = QueryPlanner()
+    retrieval = RecordingRetrieval()
+    provider = _Provider(DecisionPlannerResponse(action=ContinuationProposal(
+        proposition_or_question="Check the reported attack entry",
+        purpose="verify_compared_incidents",
+        target_objects=[DOCUMENT_ID],
+        reason="the passages need primary confirmation",
+    )))
+    try:
+        async with factory() as session:
+            result = await _use_case(
+                provider, retrieval=retrieval,
+                query_planner_provider=RecordedModelProvider(factory, planner),
+            ).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="complex-chat-plan-1",
+                question="比较 Hugging Face 与 Bitget 事件的攻击入口",
+            ))
+        assert result.mode == "accepted"
+        assert retrieval.queries == ["Hugging Face", "Bitget"]
+        assert planner.requests[0].metadata["model_purpose"] == "product.query_intent"
+        async with factory() as session:
+            run = await session.scalar(
+                select(TaskRunModel).where(TaskRunModel.role_id == "DecisionRole")
+            )
+            assert run is not None
+            context = await session.get(
+                ContextManifestVersionModel, run.context_manifest_version_id,
+            )
+            assert context is not None
+            assert context.manifest_json["query_intent"]["comparison_dimensions"] == [
+                "attack entry",
+            ]
+            assert context.manifest_json["query_intent"]["compiled_queries"] == [
+                "Hugging Face", "Bitget",
+            ]
+            assert len(context.manifest_json["retrieval_invocation_refs"]) == 2
+            assert context.manifest_json["query_intent_model_ref"].startswith("model-request:")
+            detail = await get_agent_task_detail(session, run.run_id, principal="user:test")
+            assert detail is not None
+            assert [attempt.purpose for attempt in detail.model_attempts] == [
+                "product.query_intent",
+            ]
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_targetless_retrieve_continuation_binds_retrieved_document_target() -> None:
     engine, factory = await _factory()
@@ -1123,6 +1589,11 @@ async def test_targetless_retrieve_continuation_binds_retrieved_document_target(
             )
             assert need is not None
             assert need.target_objects == [DOCUMENT_ID]
+            assert need.proposition_or_question == (
+                "What does the research note establish about the fix?"
+            )
+            assert need.purpose == "verify_retrieved_answer"
+            assert need.evidence_contract["required_source_roles"] == []
             runs = list(
                 await session.scalars(select(TaskRunModel).order_by(TaskRunModel.created_at))
             )
@@ -1131,6 +1602,51 @@ async def test_targetless_retrieve_continuation_binds_retrieved_document_target(
             assert runs[0].status == "completed"
             assert runs[1].role_id == "InvestigationRole"
             assert runs[1].status == "queued"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_comparison_continuation_keeps_both_canonical_targets() -> None:
+    class TwoTargetRetrieval(_FixtureRetrieval):
+        async def search(self, session, *, query: str, limit: int = 20, source_ids=None):
+            first = await super().search(
+                session, query=query, limit=limit, source_ids=source_ids,
+            )
+            return [*first, RetrievedCandidate(
+                candidate_id="chunk:question-second-chunk",
+                candidate_kind=CandidateKind.DOCUMENT_CHUNK,
+                object_id=OBJECT_ID,
+                document_chunk_id="question-second-chunk",
+                source_id="vendor-test",
+                revision="document-r1",
+                locator={"section": "comparison"},
+                payload={"text": "The second target needs an independent check."},
+            )]
+
+    engine, factory = await _factory()
+    provider = _Provider(DecisionPlannerResponse(action=ContinuationProposal(
+        proposition_or_question="Compare both sources with primary evidence",
+        purpose="compare_two_targets",
+        target_objects=[DOCUMENT_ID, OBJECT_ID],
+        reason="both sources need verification",
+    )))
+    try:
+        async with factory() as session:
+            result = await _use_case(provider, retrieval=TwoTargetRetrieval()).execute(
+                session, AskQuestionCommand(
+                    principal="user:test", request_id="comparison-two-targets-1",
+                    question="Compare both reported events", task_kind=TaskKind.RETRIEVE,
+                ),
+            )
+        assert result.mode == "accepted"
+        assert result.investigation is not None
+        assert result.investigation.target_object_ids == [DOCUMENT_ID, OBJECT_ID]
+        async with factory() as session:
+            need = await session.get(
+                EvidenceNeedModel, result.investigation.open_evidence_needs[0].need_id,
+            )
+            assert need is not None and need.target_objects == [DOCUMENT_ID, OBJECT_ID]
     finally:
         await engine.dispose()
 
@@ -1173,7 +1689,7 @@ async def test_targetless_retrieve_continuation_rejects_target_escape() -> None:
 
 
 @pytest.mark.asyncio
-async def test_targetless_retrieve_continuation_without_selected_target_blocks() -> None:
+async def test_targetless_retrieve_continuation_binds_single_found_target() -> None:
     engine, factory = await _factory()
     provider = _Provider(
         DecisionPlannerResponse(
@@ -1187,25 +1703,26 @@ async def test_targetless_retrieve_continuation_without_selected_target_blocks()
     )
     try:
         async with factory() as session:
-            with pytest.raises(LifecycleConflictError, match="requires a bound target"):
-                await _use_case(provider, retrieval=_FixtureRetrieval()).execute(
-                    session,
-                    AskQuestionCommand(
-                        principal="user:test",
-                        request_id="question-retrieve-blocked-1",
-                        question="Find more evidence about the research note",
-                        task_kind=TaskKind.RETRIEVE,
-                    ),
-                )
+            result = await _use_case(provider, retrieval=_FixtureRetrieval()).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="question-retrieve-blocked-1",
+                    question="Find more evidence about the research note",
+                    task_kind=TaskKind.RETRIEVE,
+                ),
+            )
+        assert result.mode == "accepted"
+        assert result.investigation is not None
+        assert result.investigation.target_object_ids == [DOCUMENT_ID]
         async with factory() as session:
             assert int(
                 await session.scalar(select(func.count()).select_from(InvestigationCaseModel)) or 0
-            ) == 0
+            ) == 1
             run = await session.scalar(select(TaskRunModel))
             execution = await session.scalar(select(ExecutionRunModel))
-            assert run is not None and run.status == "blocked"
-            assert run.stop_reason == "continuation_requires_bound_target"
-            assert execution is not None and execution.status == "blocked"
+            assert run is not None and run.status == "completed"
+            assert execution is not None and execution.status == "completed"
     finally:
         await engine.dispose()
 
@@ -1470,5 +1987,131 @@ async def test_question_runtime_terminates_failed_model_attempt() -> None:
             assert run is not None and run.status == "failed"
             assert run.stop_reason == "question_reasoning_failed"
             assert execution is not None and execution.status == "failed"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_question_timeout_returns_retryable_problem_after_terminating_runtime() -> None:
+    from apps.application.errors import DeadlineExceededError
+
+    class TimedOutProvider:
+        name = 'timeout-fixture'
+        version = '1'
+
+        async def generate_structured(self, request, response_model):
+            raise TimeoutError('logical deadline exhausted')
+
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            with pytest.raises(DeadlineExceededError) as failure:
+                await _use_case(TimedOutProvider()).execute(session, AskQuestionCommand(
+                    principal='user:test', request_id='question-timeout',
+                    question=f'What is the CVSS score for {CVE}?', cve_id=CVE,
+                ))
+            assert failure.value.retryable
+            assert failure.value.context['timeout_seconds'] == 5
+        async with factory() as session:
+            run = await session.scalar(select(TaskRunModel))
+            execution = await session.scalar(select(ExecutionRunModel))
+            assert run.status == 'failed'
+            assert run.stop_reason == 'question_deadline_exceeded'
+            assert execution.status == 'failed'
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize('question,scoped,expected', [
+    (
+        '调查 vllm-project/vllm 的关联证据、冲突、未知与外部上下文。',
+        True, TaskKind.INVESTIGATE_RELATION,
+    ),
+    ('请深入调查这个项目的安全风险和关联证据', True, TaskKind.INVESTIGATE_RELATION),
+    (
+        'Please investigate the repository and its security context.',
+        True, TaskKind.INVESTIGATE_RELATION,
+    ),
+    ('不要调查，只告诉我这个仓库的许可证', True, TaskKind.LOOKUP),  # noqa: RUF001
+    ('这份调查报告的发布日期是什么？', True, TaskKind.LOOKUP),  # noqa: RUF001
+    ('What does this investigation report say?', True, TaskKind.LOOKUP),
+    ('调查 Hugging Face 事件', False, TaskKind.RETRIEVE),
+])
+def test_scoped_investigation_intent_is_not_downgraded_to_metadata_lookup(
+    question: str, scoped: bool, expected: TaskKind,
+) -> None:
+    kind, _ = infer_question_route(
+        question, cve_id=None, object_id=DOCUMENT_ID if scoped else None,
+    )
+    assert kind is expected
+
+
+@pytest.mark.asyncio
+async def test_dossier_investigate_starts_real_case_with_the_full_question() -> None:
+    engine, factory = await _factory()
+    question = '调查 vllm-project/vllm 的关联证据、冲突、未知与外部上下文。'
+    provider = _Provider(DecisionPlannerResponse(action=FinalDecisionProposal(
+        answer_payload={'license': 'Apache-2.0'}, stop_reason='evidence_sufficient',
+    )))
+    try:
+        async with factory() as session:
+            result = await _use_case(provider).execute(session, AskQuestionCommand(
+                principal='user:test', request_id='repository-investigation-intent',
+                question=question, object_id=DOCUMENT_ID,
+            ))
+        assert result.mode == 'accepted'
+        assert result.execution_profile == 'INVESTIGATE'
+        assert result.decision is None
+        assert result.investigation is not None
+        assert result.investigation.goal == question
+        assert result.investigation.open_evidence_needs[0].question == question
+        assert provider.requests == []
+        async with factory() as session:
+            turn = await session.scalar(select(QuestionSessionTurnModel))
+            assert turn is not None and turn.task_kind == 'investigate_relation'
+            assert turn.investigation_ref == f'case:{result.investigation.case_id}'
+            run = await session.scalar(select(TaskRunModel))
+            assert run is not None and run.role_id == 'InvestigationRole'
+        await _complete_investigation_episode(factory, result.investigation.case_id)
+        async with factory() as session:
+            followup = await _use_case(provider).execute(session, AskQuestionCommand(
+                principal='user:test', request_id='repository-investigation-followup',
+                session_id=result.session_id, question='继续调查其外部安全上下文',
+            ))
+        assert followup.mode == 'accepted'
+        assert followup.investigation is not None
+        assert followup.investigation.case_id == result.investigation.case_id
+        assert followup.turn_index == 2
+        assert provider.requests == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_natural_followup_can_repeat_case_cve_but_cannot_change_it() -> None:
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            first = await _use_case(None).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="cve-intent-first",
+                question=f"调查 {CVE} 的修复情况",
+            ))
+        assert first.investigation is not None
+        await _complete_investigation_episode(factory, first.investigation.case_id)
+        async with factory() as session:
+            second = await _use_case(None).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="cve-intent-followup",
+                session_id=first.session_id, question=f"继续调查 {CVE} 的修复版本",
+            ))
+        assert second.investigation is not None
+        assert second.investigation.case_id == first.investigation.case_id
+        assert second.turn_index == 2
+        await _complete_investigation_episode(factory, first.investigation.case_id)
+        async with factory() as session:
+            with pytest.raises(LifecycleConflictError, match="cannot rebind"):
+                await _use_case(None).execute(session, AskQuestionCommand(
+                    principal="user:test", request_id="cve-intent-escape",
+                    session_id=first.session_id, question="继续调查 CVE-2026-99999 的修复版本",
+                ))
     finally:
         await engine.dispose()

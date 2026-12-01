@@ -1,7 +1,7 @@
 # `packages.enrichment`
 
 <!-- BEGIN GENERATED ENRICHMENT STATUS -->
-## Current M3 formal evidence (generated)
+## Retained M3 formal evidence (generated)
 
 Competition aggregation: TP=292, FP=1, FN=1, micro precision=99.659%, micro recall=99.659%.
 
@@ -22,11 +22,19 @@ Inspect exact gold/predictions/missing/extra facts in `benchmarks/m3/current-str
 
 `packages.enrichment` is the implementation owner of M3 processing that creates additional security claims/relations from existing or newly acquired evidence. Technical Design 1 freezes enrichment authority, vocabulary boundaries, and the M3→M4 handoff; this module documents processor composition, provider querying, semantic extraction, and extension rules.
 
+## Material quality and unattended model stages
+
+Semantic and normative processors recheck the current document material assessment before provider invocation, including historical records without a stored assessment. Recognized error pages, access walls and unusable bodies raise `DocumentMaterialRejectedError`; no model call or accepted semantic claim is produced from that material. A successful fetch is not a quality verdict.
+
+The worker first commits lexical indexes, then enters optional model stages only when `SECFUSION_BACKGROUND_LLM_ENABLED=true`. The switch is process orchestration, not a change to semantic evidence validation. Deterministic CVE provider enrichment, repository graph association and fix-boundary processing do not require an LLM and continue while the switch is off. Interactive investigation composition retains its provider configuration.
+
 ## Vulnerability enrichment runtime
 
 `runtime/` implements the M3 `EnrichmentRole` adapter on the shared Task Runtime. `EnrichmentStateBuilder` materializes the twelve `enrichment-v1` dimensions as `resolved / conflict / unknown / missing`; `EnrichmentDimensionSpec` is an internal vocabulary-derived state specification, not a second M4 requirement protocol. Execution block/failure stays in `EnrichmentAttempt` rather than adding a fifth domain state.
 
 `EnrichmentStatePlanner` selects from the closed operator registry according to missing dimensions and prior attempts. An operator declares dimensions it directly produces separately from dimensions it only enables, preventing a provider range/reference from being misreported as a resolved canonical fact. Deterministic graph-completion operators may additionally be marked supplemental: `graph.github_references` and `graph.osv_fix_boundary` can still run after `FIX_REMEDIATION` is already resolved when an exact graph prerequisite is present but the corresponding development/fix edge is missing. Supplemental execution never reclassifies the dimension as missing and does not enter the formal M3 denominator. Background `enrichment.requested` work and delegated child EnrichmentTask use the same `EnrichmentRole`, state builder, operator path, EvidenceIngress and Knowledge Writer.
+
+An explicitly admitted task can additionally request `refresh_dimensions`, which must be a subset of its required dimensions. The same closed registry then attempts eligible operators for those dimensions even when their current state is conflict or unknown. Each operator still runs at most once per TaskRun; existing facts, conflicts and explicit unknowns remain authoritative. Omitted refresh dimensions preserve the default background/delegation behavior. Product submissions enter this contract through `apps/application/commands/start_enrichment.py`, persist the canonical role, execution context and queued TaskEvent deliveries, and use the existing task event scheduler/worker. Public retries reuse a principal/target/key-derived TaskRun identity and compare the request digest retained in its immutable execution trace.
 
 `VulnerabilityEnrichmentService` remains the provider-query primitive used by the Role and by deterministic tests. It uses `monitoring.AcquisitionService` for fresh reads. Each returned envelope is accepted through `EvidenceIngress` before a processor creates `EnrichmentCandidate` output. Processors do not turn raw HTTP results directly into Knowledge.
 
@@ -85,6 +93,12 @@ Model output does not define the vocabulary. A known term is canonical only when
 ## AI provider boundary
 
 `providers/` implements the generic `ModelProvider` / embedding contracts using configured OpenAI-compatible endpoints. `packages.enrichment` owns provider composition because model use here is an enrichment implementation detail; model-independent request/response protocols live in `packages.shared`.
+
+`SECFUSION_MODEL_RESPONSE_FORMAT` selects `auto`, `json_schema`, or `json_object`. `auto` preserves 400/422 negotiation for unknown endpoints. Once a provider's dialect is known, pin it: `json_object` adds the same JSON Schema to the system instruction and still validates the returned object locally, while issuing one HTTP exchange per recorder attempt. Strict `json_schema` never silently falls back. The selected format is part of the evaluation DeploymentRevision configuration digest.
+
+The OpenAI-compatible adapter optionally reads real chat-completion SSE and forwards `content` and `reasoning_content` deltas to a caller callback while assembling the same validated structured result and usage record. Product QUESTIONS uses this callback; background enrichment and formal QA retain the ordinary non-streaming path. HTTP 408/429/selected-5xx and authentication failures keep the recorded provider's existing retry/fail classification on both paths.
+
+When a provider returns HTTP 200 with syntactically invalid JSON, the adapter raises a retryable malformed-output error without logging the response body. The recorded model wrapper may issue another bounded `ModelAttempt` under the same logical request; a valid JSON object that fails the declared response schema still fails immediately. This distinction came from a live InvestigationRole response that otherwise failed the whole Case before Decision finalization.
 
 No model endpoint is required for the deterministic M1–M3 path. Workers skip dense/semantic continuations when model configuration is absent.
 

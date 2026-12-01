@@ -4,7 +4,13 @@ from pathlib import Path
 PACKAGE_ROOT = Path("packages")
 
 ALLOWED_CROSS_PACKAGE_PREFIXES = {
-    "investigation": ("packages.intelligence.retrieval",),
+    "investigation": (
+        "packages.intelligence.retrieval",
+        # A delegation names M3's canonical dimension contract, never its storage or writers.
+        "packages.intelligence.knowledge.vocabulary",
+        # Value-only budget/request-count reads; runtime ORM storage stays private.
+        "packages.runtime.read",
+    ),
 }
 
 ALLOWED_PACKAGE_DEPENDENCIES = {

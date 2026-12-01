@@ -9,6 +9,8 @@
     "archive_state",
     "issue_identity",
     "pull_request_identity",
+    "pull_request_changed_files",
+    "commit_release_ancestry",
     "commit_identity",
     "release_identity",
     "merge_commit_relation",
@@ -35,7 +37,8 @@
       "kvcache-ai/Mooncake",
       "ai-dynamo/dynamo",
       "kserve/kserve",
-      "safetensors/safetensors"
+      "safetensors/safetensors",
+      "morluto/rea"
     ]
   },
   "time_semantics": {

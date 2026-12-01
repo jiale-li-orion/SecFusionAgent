@@ -27,6 +27,7 @@ from packages.intelligence.normalization.hot_bug import HotBugIngress
 from packages.intelligence.storage.factory import create_artifact_store
 from packages.intelligence.structured.github_repo import GitHubRepoMapper
 from packages.intelligence.structured.service import StructuredIndexService
+from packages.monitoring.hot_admission import HotAdmissionReceiptService
 from packages.monitoring.hot_window import HotWindowCollector
 from packages.monitoring.incident_signal import IncidentSignalCollector
 from packages.monitoring.managed_content import ManagedContentCollector
@@ -46,6 +47,15 @@ from packages.sources.errors import SourceFetchFailed
 from packages.sources.registry.loader import load_source_definitions
 
 
+def _collection_proxy(settings: Settings, source_id: str) -> str | None:
+    proxy = (settings.upstream_http_proxy or "").strip()
+    if not proxy:
+        return None
+    if "*" in settings.source_proxy_ids or source_id in settings.source_proxy_ids:
+        return proxy
+    return None
+
+
 async def execute_collection_run(run_id: str, settings: Settings) -> str:
     """Execute one durable acquisition run idempotently."""
 
@@ -57,7 +67,21 @@ async def execute_collection_run(run_id: str, settings: Settings) -> str:
             context = await start_acquisition_run(session, run_id)
         if context is None:
             return "ignored"
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        # A host proxy may be required for selected providers while making other
+        # public sources less reliable. When configured, source routing is explicit:
+        # opted-in sources use the proxy and every other scheduled source goes direct.
+        proxy = _collection_proxy(settings, context.source.source_id)
+        try:
+            client = httpx.AsyncClient(timeout=30.0, proxy=proxy, trust_env=False)
+        except Exception as exc:
+            failure = classify_source_failure(
+                exc,
+                consecutive_failures=context.state.consecutive_failures,
+            )
+            async with factory() as session, session.begin():
+                await fail_acquisition_run(session, run_id, failure)
+            return failure.status
+        async with client:
             adapter = create_source_adapter(context.source, client, settings)
             try:
                 async with asyncio.timeout(settings.collection_run_timeout_seconds):
@@ -70,7 +94,9 @@ async def execute_collection_run(run_id: str, settings: Settings) -> str:
                             {context.source.adapter_type: normalizer},
                             ttl_seconds=settings.hot_cache_ttl_seconds,
                         )
-                        hot_result = await HotWindowCollector(adapter, ingress).collect(
+                        hot_result = await HotWindowCollector(
+                            adapter, ingress, HotAdmissionReceiptService(factory)
+                        ).collect(
                             context.source,
                             context.state,
                             acquisition_run_id=context.run_id,

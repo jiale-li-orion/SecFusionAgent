@@ -3,8 +3,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
-from sqlalchemy import func, literal_column, or_, select
+from sqlalchemy import and_, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Select
 
 from packages.intelligence.retrieval.contracts import CandidateKind, RetrievedCandidate
@@ -141,6 +142,25 @@ class StructuredRetrievalOperator:
         ]
 
 
+def _is_current_document_revision():
+    newer = aliased(DocumentRevisionModel)
+    return ~(
+        select(newer.document_revision_id)
+        .where(
+            newer.document_id == DocumentRevisionModel.document_id,
+            or_(
+                newer.created_at > DocumentRevisionModel.created_at,
+                and_(
+                    newer.created_at == DocumentRevisionModel.created_at,
+                    newer.document_revision_id > DocumentRevisionModel.document_revision_id,
+                ),
+            ),
+        )
+        .correlate(DocumentRevisionModel)
+        .exists()
+    )
+
+
 def build_lexical_search_statement(
     *,
     query: str,
@@ -182,7 +202,7 @@ def build_lexical_search_statement(
             ObservationModel.observation_id == DocumentRevisionModel.observation_id,
         )
         .join(SourceModel, SourceModel.source_id == ObservationModel.source_id)
-        .where(vector.op("@@")(tsquery))
+        .where(vector.op("@@")(tsquery), _is_current_document_revision())
     )
     if source_ids:
         statement = statement.where(ObservationModel.source_id.in_(source_ids))
@@ -190,6 +210,60 @@ def build_lexical_search_statement(
 
 
 class LexicalRetrievalOperator:
+    async def search_compact_name(
+        self,
+        session: AsyncSession,
+        *,
+        query: str,
+        limit: int = 20,
+    ) -> list[RetrievedCandidate]:
+        """Recover names written with spaces, e.g. Huggingface / Hugging Face.
+
+        This bounded fallback runs only after exact lexical search misses. It
+        never turns an arbitrary long sentence into a broad substring scan.
+        """
+        folded = "".join(
+            character.lower() for character in query if character.isascii() and character.isalnum()
+        )
+        if len(folded) < 6 or len(folded) > 64:
+            return []
+        compact_text = func.regexp_replace(
+            func.lower(DocumentChunkModel.text),
+            "[^a-z0-9]+",
+            "",
+            "g",
+        )
+        rows = (
+            await session.execute(
+                select(
+                    DocumentChunkModel,
+                    DocumentRevisionModel,
+                    DocumentModel,
+                    ObservationModel,
+                    SourceModel,
+                )
+                .join(
+                    DocumentRevisionModel,
+                    DocumentRevisionModel.document_revision_id
+                    == DocumentChunkModel.document_revision_id,
+                )
+                .join(DocumentModel, DocumentModel.document_id == DocumentRevisionModel.document_id)
+                .join(
+                    ObservationModel,
+                    ObservationModel.observation_id == DocumentRevisionModel.observation_id,
+                )
+                .join(SourceModel, SourceModel.source_id == ObservationModel.source_id)
+                .where(compact_text.contains(folded), _is_current_document_revision())
+                .order_by(
+                    func.strpos(compact_text, folded),
+                    DocumentChunkModel.ordinal,
+                    DocumentChunkModel.chunk_id,
+                )
+                .limit(limit)
+            )
+        ).all()
+        return [_document_candidate(*row, score_channels={"compact_name": 1.0}) for row in rows]
+
     async def search(
         self,
         session: AsyncSession,
@@ -290,6 +364,109 @@ class LexicalRetrievalOperator:
         return [candidate for key in parsed if (candidate := candidates.get(key)) is not None]
 
 
+class DocumentRetrievalOperator:
+    """Read source text at the current document revision, without inventing facts."""
+
+    async def bind_evidence(
+        self, session: AsyncSession, candidates: list[RetrievedCandidate],
+    ) -> list[RetrievedCandidate]:
+        """Bind retrieved passages to an existing link from their exact source revision."""
+        chunk_ids = [item.document_chunk_id for item in candidates if item.document_chunk_id]
+        if not chunk_ids:
+            return candidates
+        support = (
+            select(EvidenceLinkModel.evidence_link_id)
+            .where(
+                EvidenceLinkModel.target_kind == "object",
+                EvidenceLinkModel.target_id == DocumentModel.object_id,
+                EvidenceLinkModel.observation_id == DocumentRevisionModel.observation_id,
+            )
+            .order_by(EvidenceLinkModel.evidence_link_id)
+            .limit(1)
+            .correlate(DocumentModel, DocumentRevisionModel)
+            .scalar_subquery()
+        )
+        rows = (await session.execute(
+            select(
+                DocumentChunkModel.chunk_id, DocumentChunkModel.document_revision_id,
+                DocumentModel.object_id, support,
+            )
+            .join(DocumentRevisionModel, DocumentRevisionModel.document_revision_id
+                  == DocumentChunkModel.document_revision_id)
+            .join(DocumentModel, DocumentModel.document_id == DocumentRevisionModel.document_id)
+            .where(DocumentChunkModel.chunk_id.in_(chunk_ids))
+        )).all()
+        refs = {(row[0], row[1], row[2]): row[3] for row in rows}
+        return [
+            item.model_copy(update={
+                "evidence_ref": refs.get((item.document_chunk_id, item.revision, item.object_id)),
+            }) if item.document_chunk_id else item
+            for item in candidates
+        ]
+
+    async def for_object(
+        self, session: AsyncSession, *, object_id: str, limit: int = 20, offset: int = 0
+    ) -> list[RetrievedCandidate]:
+        latest = select(
+            DocumentRevisionModel.document_revision_id.label("revision_id"),
+            func.row_number()
+            .over(
+                partition_by=DocumentRevisionModel.document_id,
+                order_by=(
+                    DocumentRevisionModel.created_at.desc(),
+                    DocumentRevisionModel.document_revision_id.desc(),
+                ),
+            )
+            .label("position"),
+        ).subquery()
+        support = (
+            select(EvidenceLinkModel.evidence_link_id)
+            .where(
+                EvidenceLinkModel.target_kind == "object",
+                EvidenceLinkModel.target_id == DocumentModel.object_id,
+                EvidenceLinkModel.observation_id == ObservationModel.observation_id,
+            )
+            .order_by(EvidenceLinkModel.evidence_link_id)
+            .limit(1)
+            .correlate(DocumentModel, ObservationModel)
+            .scalar_subquery()
+        )
+        rows = (
+            await session.execute(
+                select(
+                    DocumentChunkModel,
+                    DocumentRevisionModel,
+                    DocumentModel,
+                    ObservationModel,
+                    SourceModel,
+                    support,
+                )
+                .join(
+                    DocumentRevisionModel,
+                    DocumentRevisionModel.document_revision_id
+                    == DocumentChunkModel.document_revision_id,
+                )
+                .join(latest, latest.c.revision_id == DocumentRevisionModel.document_revision_id)
+                .join(DocumentModel, DocumentModel.document_id == DocumentRevisionModel.document_id)
+                .join(
+                    ObservationModel,
+                    ObservationModel.observation_id == DocumentRevisionModel.observation_id,
+                )
+                .join(SourceModel, SourceModel.source_id == ObservationModel.source_id)
+                .where(DocumentModel.object_id == object_id, latest.c.position == 1)
+                .order_by(DocumentModel.document_id, DocumentChunkModel.ordinal)
+                .offset(max(0, offset))
+                .limit(max(0, min(limit, 100)))
+            )
+        ).all()
+        return [
+            _document_candidate(*row[:5], score_channels={"document": 1.0}).model_copy(
+                update={"evidence_ref": row[5]}
+            )
+            for row in rows
+        ]
+
+
 class DenseRetrievalOperator:
     async def search(
         self,
@@ -323,7 +500,7 @@ class DenseRetrievalOperator:
                 ObservationModel.observation_id == DocumentRevisionModel.observation_id,
             )
             .join(SourceModel, SourceModel.source_id == ObservationModel.source_id)
-            .where(DocumentChunkModel.embedding.is_not(None))
+            .where(DocumentChunkModel.embedding.is_not(None), _is_current_document_revision())
         )
         if source_ids:
             statement = statement.where(ObservationModel.source_id.in_(source_ids))
@@ -432,6 +609,7 @@ class EvidenceRetrievalOperator:
         *,
         target_kind: str,
         target_id: str,
+        limit: int | None = None,
     ) -> list[RetrievedCandidate]:
         rows = (
             await session.execute(
@@ -454,7 +632,12 @@ class EvidenceRetrievalOperator:
                     EvidenceLinkModel.target_kind == target_kind,
                     EvidenceLinkModel.target_id == target_id,
                 )
-                .order_by(ObservationModel.observed_at, EvidenceLinkModel.evidence_link_id)
+                .order_by(
+                    ObservationModel.observed_at.desc() if limit is not None
+                    else ObservationModel.observed_at,
+                    EvidenceLinkModel.evidence_link_id,
+                )
+                .limit(limit)
             )
         ).all()
         return [

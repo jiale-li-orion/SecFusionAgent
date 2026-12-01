@@ -1,9 +1,9 @@
 <!-- GENERATED from fault-recovery benchmark JSON; DO NOT EDIT BY HAND. -->
 # Engineering fault/recovery benchmark
 
-- Benchmark run: `dcdd9e23-3fc8-407d-af39-8b5ef93ff62d`
-- Deployment: `deployment:0e16e1b574d5b6383434e7fc80f64cc4`
-- Suite: `engineering-fault-recovery@4`
+- Benchmark run: `8ef12b6d-6d85-4c83-b6a9-4271f73452b6`
+- Deployment: `deployment:2713f58f83915b2d0d0a9621ed4b7ac7`
+- Suite: `engineering-fault-recovery@6`
 - Fault-recovery success: 100.0%
 
 | Case | Success | Mechanism | Diagnostics |

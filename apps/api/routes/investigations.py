@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Literal
 
-from fastapi import APIRouter, Query, Request, Response, status
+from fastapi import APIRouter, Header, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from apps.api.dependencies import RequestContextDep, SessionDep
 from apps.api.errors import ProblemDetail
+from apps.application.authentication import resolve_authenticated_account
 from apps.application.commands.investigation_lifecycle import (
     CancelInvestigationCommand,
     CancelInvestigationUseCase,
@@ -17,6 +19,7 @@ from apps.application.commands.start_investigation import (
     StartInvestigationCommand,
     StartInvestigationUseCase,
 )
+from apps.application.errors import ResourceNotFoundError
 from apps.application.queries.investigations import InvestigationQueries
 from apps.application.queries.runtime_activity import get_runtime_activity
 from apps.application.views.investigations import (
@@ -71,6 +74,8 @@ async def start_investigation(
     use_case = StartInvestigationUseCase(
         policy_path=settings.runtime_policy_path,
         task_event_stream_name=settings.task_event_stream_name,
+        model_token_reservation_per_attempt=settings.model_token_reservation_per_attempt,
+        model_max_attempts=settings.model_max_attempts,
     )
     result = await use_case.execute(
         session,
@@ -78,6 +83,7 @@ async def start_investigation(
             principal=context.principal,
             request_id=context.request_id,
             trace_id=context.trace_id,
+            idempotency_key=context.idempotency_key,
             cve_id=payload.cve_id,
             object_id=payload.object_id,
             goal=payload.goal,
@@ -93,6 +99,7 @@ async def start_investigation(
         ),
     )
     response.headers["Location"] = f"/api/v1/investigations/{result.investigation.case_id}"
+    response.headers["ETag"] = f'"{result.investigation.revision}"'
     return result.investigation
 
 
@@ -103,12 +110,14 @@ async def list_investigations(
     limit: int = Query(default=50, ge=1, le=100),
     cursor: str | None = None,
     investigation_status: str | None = Query(default=None, alias="status"),
+    origin_scope: Literal["product"] | None = None,
 ) -> InvestigationPage:
     return await InvestigationQueries().list(
         session,
         limit=limit,
         cursor=cursor,
         status=investigation_status,
+        product_only=origin_scope == "product",
         principal=context.principal,
     )
 
@@ -120,10 +129,13 @@ async def list_investigations(
 )
 async def get_investigation(
     case_id: str,
+    response: Response,
     session: SessionDep,
     context: RequestContextDep,
 ) -> InvestigationView:
-    return await InvestigationQueries().get(session, case_id, principal=context.principal)
+    result = await InvestigationQueries().get(session, case_id, principal=context.principal)
+    response.headers["ETag"] = f'"{result.revision}"'
+    return result
 
 
 @router.post(
@@ -137,11 +149,13 @@ async def get_investigation(
 )
 async def cancel_investigation(
     case_id: str,
+    response: Response,
     session: SessionDep,
     context: RequestContextDep,
+    expected_revision: str = Header(alias="If-Match", pattern=r'^(?:[0-9]+|"[0-9]+")$'),
 ) -> InvestigationView:
     settings = get_settings()
-    return await CancelInvestigationUseCase(
+    result = await CancelInvestigationUseCase(
         task_event_stream_name=settings.task_event_stream_name,
     ).execute(
         session,
@@ -149,8 +163,12 @@ async def cancel_investigation(
             principal=context.principal,
             request_id=context.request_id,
             case_id=case_id,
+            idempotency_key=context.idempotency_key,
+            expected_revision=int(expected_revision.strip('"')),
         ),
     )
+    response.headers["ETag"] = f'"{result.revision}"'
+    return result
 
 
 @router.get(
@@ -161,11 +179,11 @@ async def cancel_investigation(
 async def investigation_activity(
     case_id: str,
     session: SessionDep,
+    context: RequestContextDep,
 ) -> ProductRuntimeActivityView:
+    await InvestigationQueries().require_access(session, case_id, principal=context.principal)
     result = await get_runtime_activity(session, case_id)
     if result is None:
-        from apps.application.errors import ResourceNotFoundError
-
         raise ResourceNotFoundError("investigation not found", context={"case_id": case_id})
     return result
 
@@ -175,12 +193,12 @@ async def investigation_events(
     case_id: str,
     request: Request,
     session: SessionDep,
+    context: RequestContextDep,
     follow: bool = Query(default=True),
 ) -> StreamingResponse:
+    await InvestigationQueries().require_access(session, case_id, principal=context.principal)
     initial = await get_runtime_activity(session, case_id)
     if initial is None:
-        from apps.application.errors import ResourceNotFoundError
-
         raise ResourceNotFoundError("investigation not found", context={"case_id": case_id})
     last_event_id = request.headers.get("Last-Event-ID")
     factory = request.app.state.session_factory
@@ -191,6 +209,15 @@ async def investigation_events(
         heartbeat_ticks = 0
         while True:
             async with factory() as read_session:
+                account = await resolve_authenticated_account(request, read_session)
+                if account is None or account.principal != context.principal:
+                    break
+                try:
+                    await InvestigationQueries().require_access(
+                        read_session, case_id, principal=context.principal
+                    )
+                except ResourceNotFoundError:
+                    break
                 activity = await get_runtime_activity(read_session, case_id)
             events = activity.events if activity is not None else []
             if cursor and not seen:
@@ -202,11 +229,7 @@ async def investigation_events(
                 seen.add(event.event_id)
                 cursor = event.event_id
                 payload = json.dumps(event.model_dump(mode="json"), ensure_ascii=False)
-                yield (
-                    f"id: {event.event_id}\n"
-                    f"event: {event.event_type}\n"
-                    f"data: {payload}\n\n"
-                )
+                yield (f"id: {event.event_id}\nevent: {event.event_type}\ndata: {payload}\n\n")
             if not follow or await request.is_disconnected():
                 break
             heartbeat_ticks += 1

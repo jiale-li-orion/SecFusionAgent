@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.intelligence.documents.chunking import chunk_sections
 from packages.intelligence.documents.parsers import ManagedDocumentParser
+from packages.intelligence.documents.quality import assess_document_quality
 from packages.intelligence.ingestion.evidence import EvidenceIngress
 from packages.intelligence.storage.document_models import (
     DocumentChunkModel,
@@ -68,7 +69,9 @@ class ManagedDocumentService:
         observation = await self._evidence_ingress.accept(session, source, envelope)
         existing_revision = await session.scalar(
             select(DocumentRevisionModel).where(
-                DocumentRevisionModel.observation_id == observation.observation_id
+                DocumentRevisionModel.observation_id == observation.observation_id,
+                DocumentRevisionModel.parser_name == parser.NAME,
+                DocumentRevisionModel.parser_version == parser.VERSION,
             )
         )
         if existing_revision is not None:
@@ -182,7 +185,16 @@ class ManagedDocumentService:
             await session.flush()
 
         document_revision_id = _stable_id(
-            f"document-revision:{document_id}:{observation.observation_id}"
+            f"document-revision:{document_id}:{observation.observation_id}:"
+            f"{parser.NAME}:{parser.VERSION}"
+        )
+        sections = parser.parse(envelope.content_bytes())
+        quality = assess_document_quality(
+            "\n".join(
+                "\n".join(filter(None, (section.section, section.text))) for section in sections
+            ),
+            title=_metadata_text(envelope, "title"),
+            canonical_url=envelope.canonical_url,
         )
         session.add(
             DocumentRevisionModel(
@@ -191,7 +203,10 @@ class ManagedDocumentService:
                 observation_id=observation.observation_id,
                 external_revision=envelope.external_revision,
                 title=_metadata_text(envelope, "title"),
-                metadata_json=dict(envelope.request_metadata),
+                metadata_json={
+                    **envelope.request_metadata,
+                    "content_quality": quality.to_metadata(),
+                },
                 published_at=envelope.published_at,
                 updated_at=envelope.updated_at,
                 content_hash=envelope.content_hash,
@@ -201,8 +216,7 @@ class ManagedDocumentService:
             )
         )
         await session.flush()
-        sections = parser.parse(envelope.content_bytes())
-        chunks = chunk_sections(sections)
+        chunks = chunk_sections(sections) if quality.usable else []
         chunk_ids: list[str] = []
         for chunk in chunks:
             chunk_id = _stable_id(
@@ -245,29 +259,42 @@ class ManagedDocumentService:
         locator_hash = sha256(
             json.dumps(locator, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        session.add(
-            EvidenceLinkModel(
-                evidence_link_id=_stable_id(
-                    f"evidence-link:object:{object_id}:{observation.observation_id}:{locator_hash}"
-                ),
-                target_kind="object",
-                target_id=object_id,
-                observation_id=observation.observation_id,
-                artifact_id=observation.artifact_id,
-                locator=locator,
-                locator_hash=locator_hash,
-            )
+        evidence_link_id = _stable_id(
+            f"evidence-link:object:{object_id}:{observation.observation_id}:{locator_hash}"
         )
+        if await session.get(EvidenceLinkModel, evidence_link_id) is None:
+            session.add(
+                EvidenceLinkModel(
+                    evidence_link_id=evidence_link_id,
+                    target_kind="object",
+                    target_id=object_id,
+                    observation_id=observation.observation_id,
+                    artifact_id=observation.artifact_id,
+                    locator=locator,
+                    locator_hash=locator_hash,
+                )
+            )
 
         change_type = "new_document" if is_new_document else "new_revision"
+        if (
+            not is_new_document
+            and await session.scalar(
+                select(DocumentRevisionModel.document_revision_id).where(
+                    DocumentRevisionModel.observation_id == observation.observation_id,
+                    DocumentRevisionModel.document_revision_id != document_revision_id,
+                )
+            )
+            is not None
+        ):
+            change_type = "reparsed"
         insight_candidate_id = _stable_id(f"insight-candidate:{document_revision_id}")
         session.add(
             InsightCandidateModel(
                 insight_candidate_id=insight_candidate_id,
                 document_revision_id=document_revision_id,
                 change_type=change_type,
-                evidence_maturity="raw_managed",
-                promotion_state="candidate",
+                evidence_maturity="raw_managed" if quality.usable else "material_rejected",
+                promotion_state="candidate" if quality.usable else "rejected",
                 related_object_ids=[object_id],
                 related_claim_ids=[],
                 related_relation_ids=[],
@@ -299,21 +326,22 @@ class ManagedDocumentService:
                 available_at=now,
             )
         )
-        session.add(
-            OutboxEventModel(
-                event_id=_stable_id(f"outbox:document.index.requested:{run_id}"),
-                topic="document.index.requested",
-                aggregate_id=document_revision_id,
-                payload={
-                    "document_revision_id": document_revision_id,
-                    "chunk_ids": chunk_ids,
-                    "knowledge_revision": revision.revision,
-                },
-                status="pending",
-                attempts=0,
-                available_at=now,
+        if quality.usable:
+            session.add(
+                OutboxEventModel(
+                    event_id=_stable_id(f"outbox:document.index.requested:{run_id}"),
+                    topic="document.index.requested",
+                    aggregate_id=document_revision_id,
+                    payload={
+                        "document_revision_id": document_revision_id,
+                        "chunk_ids": chunk_ids,
+                        "knowledge_revision": revision.revision,
+                    },
+                    status="pending",
+                    attempts=0,
+                    available_at=now,
+                )
             )
-        )
         run = await session.get(ProcessingRunModel, run_id)
         if run is None:
             raise RuntimeError("managed document processing run disappeared")

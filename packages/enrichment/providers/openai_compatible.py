@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, TypeVar
 
 import httpx
 from pydantic import BaseModel, JsonValue
@@ -10,10 +11,12 @@ from packages.intelligence.retrieval.contracts import EmbeddingBatch
 from packages.shared.model_provider import (
     ModelProviderAuthError,
     ModelProviderError,
+    ModelProviderMalformedOutputError,
     ModelProviderRateLimited,
     ModelProviderResponseError,
     ModelProviderTransientError,
     ProviderModelResult,
+    ProviderResponseMetadata,
     ProviderUsage,
     StructuredModelRequest,
 )
@@ -94,10 +97,23 @@ def select_discovered_chat_model(model_ids: list[str]) -> str:
     )
 
 
+def _use_json_object_format(payload: dict[str, Any], schema: dict[str, Any]) -> None:
+    payload["response_format"] = {"type": "json_object"}
+    system_content = payload["messages"][0]["content"]
+    if not isinstance(system_content, str):
+        raise RuntimeError("structured model system instruction must be text")
+    rendered_schema = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    payload["messages"][0]["content"] = (
+        f"{system_content}\n\n"
+        "Return only one JSON object that conforms exactly to this JSON "
+        f"Schema: {rendered_schema}"
+    )
+
+
 class OpenAICompatibleProvider:
     """Small OpenAI-compatible adapter for M3 semantic extraction and embeddings."""
 
-    ADAPTER_VERSION = "openai-compatible-v1"
+    ADAPTER_VERSION = "openai-compatible-v2"
 
     def __init__(
         self,
@@ -111,6 +127,8 @@ class OpenAICompatibleProvider:
         max_tokens: int | None = None,
         temperature: float | None = 0.0,
         reasoning_effort: str | None = None,
+        response_format: Literal["auto", "json_schema", "json_object"] = "auto",
+        on_delta: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._client = client
         self._base_url = base_url.rstrip("/")
@@ -121,6 +139,10 @@ class OpenAICompatibleProvider:
         self._max_tokens = max_tokens
         self._temperature = temperature
         self._reasoning_effort = reasoning_effort
+        if response_format not in {"auto", "json_schema", "json_object"}:
+            raise ValueError("unsupported model response format")
+        self._response_format = response_format
+        self._on_delta = on_delta
         self.name = chat_model or "openai-compatible"
         self.version = self.ADAPTER_VERSION
 
@@ -167,47 +189,15 @@ class OpenAICompatibleProvider:
             payload["max_tokens"] = self._max_tokens
         if self._reasoning_effort is not None:
             payload["reasoning_effort"] = self._reasoning_effort
+        if self._response_format == "json_object":
+            _use_json_object_format(payload, schema)
         response_format_fallback = False
-        response = await self._post("/chat/completions", payload)
-        if response.status_code in {400, 422}:
+        response = await self._chat_completion(payload)
+        if self._response_format == "auto" and response.status_code in {400, 422}:
             response_format_fallback = True
-            payload["response_format"] = {"type": "json_object"}
-            fallback_schema = json.dumps(
-                schema,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            system_content = payload["messages"][0]["content"]
-            if not isinstance(system_content, str):
-                raise RuntimeError("structured model system instruction must be text")
-            payload["messages"][0]["content"] = (
-                f"{system_content}\n\n"
-                "The provider does not support strict json_schema response format for this "
-                "request. Return only one JSON object that conforms exactly to this JSON "
-                f"Schema: {fallback_schema}"
-            )
-            response = await self._post("/chat/completions", payload)
+            _use_json_object_format(payload, schema)
+            response = await self._chat_completion(payload)
         data = _response_json(response)
-        try:
-            choices = data["choices"]
-            message = choices[0]["message"]
-            content = message["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise AIProviderResponseError(
-                "chat response is missing choices[0].message.content"
-            ) from exc
-        if not isinstance(content, str):
-            raise AIProviderResponseError("chat response content must be a JSON string")
-        try:
-            parsed = json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise AIProviderResponseError("chat response content is not valid JSON") from exc
-        try:
-            output = response_model.model_validate(parsed)
-        except Exception as exc:
-            raise AIProviderResponseError(
-                f"chat response does not satisfy {response_model.__name__}"
-            ) from exc
         usage = _provider_usage(data.get("usage"))
         provider_request_id = response.headers.get("x-request-id")
         if not provider_request_id:
@@ -219,13 +209,59 @@ class OpenAICompatibleProvider:
             if isinstance(actual_model_raw, str) and actual_model_raw
             else self._chat_model
         )
+        raw_choices = data.get("choices")
+        choice = raw_choices[0] if isinstance(raw_choices, list) and raw_choices else None
+        raw_finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+        finish_reason = raw_finish_reason if isinstance(raw_finish_reason, str) else None
+        telemetry = ProviderResponseMetadata(
+            actual_model=actual_model,
+            provider_request_id=provider_request_id,
+            usage=usage,
+            finish_reason=finish_reason,
+        )
+        try:
+            choices = data["choices"]
+            message = choices[0]["message"]
+            content = message["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AIProviderResponseError(
+                "chat response is missing choices[0].message.content",
+                response_metadata=telemetry,
+            ) from exc
+        if not isinstance(content, str):
+            raise AIProviderResponseError(
+                "chat response content must be a JSON string", response_metadata=telemetry,
+            )
+        raw_response_content = (
+            content
+            if request.metadata.get("model_payload_persistence") == "redacted_runtime_artifact"
+            else None
+        )
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            raise ModelProviderMalformedOutputError(
+                "chat response content is not valid JSON",
+                response_metadata=telemetry,
+                raw_response_content=raw_response_content,
+            ) from None
+        try:
+            output = response_model.model_validate(parsed)
+        except Exception:
+            raise AIProviderResponseError(
+                f"chat response does not satisfy {response_model.__name__}",
+                response_metadata=telemetry,
+                raw_response_content=raw_response_content,
+            ) from None
         response_metadata: dict[str, JsonValue] = {
-            "response_format": "json_object" if response_format_fallback else "json_schema",
+            "response_format": payload["response_format"]["type"],
             "response_format_fallback": response_format_fallback,
+            "http_exchanges": 2 if response_format_fallback else 1,
             "http_status": response.status_code,
             "max_tokens": self._max_tokens,
             "temperature": self._temperature,
             "reasoning_effort": self._reasoning_effort,
+            "finish_reason": finish_reason,
         }
         return ProviderModelResult(
             output=output,
@@ -316,6 +352,104 @@ class OpenAICompatibleProvider:
             )
         return response
 
+    async def _chat_completion(self, payload: dict[str, Any]) -> httpx.Response:
+        if self._on_delta is None:
+            return await self._post("/chat/completions", payload)
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        stream_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        content_parts: list[str] = []
+        response_data: dict[str, Any] = {}
+        finish_reason: str | None = None
+        try:
+            async with self._client.stream(
+                "POST",
+                f"{self._base_url}/chat/completions",
+                json=stream_payload,
+                headers=headers,
+            ) as response:
+                if response.status_code == 429:
+                    raise AIProviderRateLimited(
+                        "model provider rate limit reached",
+                        retry_after_seconds=_retry_after_seconds(response),
+                    )
+                if response.status_code in {401, 403}:
+                    raise AIProviderAuthError(
+                        f"model provider authentication failed with HTTP {response.status_code}"
+                    )
+                if response.status_code in {408, 500, 502, 503, 504}:
+                    raise ModelProviderTransientError(
+                        f"model provider returned HTTP {response.status_code}",
+                        retry_after_seconds=_retry_after_seconds(response),
+                    )
+                if response.is_error:
+                    return httpx.Response(
+                        response.status_code,
+                        content=await response.aread(),
+                        headers=_decoded_response_headers(response.headers),
+                        request=response.request,
+                    )
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        raise AIProviderResponseError(
+                            "model provider sent malformed SSE JSON"
+                        ) from exc
+                    if not isinstance(chunk, dict):
+                        raise AIProviderResponseError("model provider SSE chunk must be an object")
+                    for key in ("id", "model", "usage"):
+                        if key in chunk and chunk[key] is not None:
+                            response_data[key] = chunk[key]
+                    choices = chunk.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    choice = choices[0]
+                    if isinstance(choice, dict) and isinstance(choice.get("finish_reason"), str):
+                        finish_reason = choice["finish_reason"]
+                    delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                    if not isinstance(delta, dict):
+                        continue
+                    for key, kind in (("reasoning_content", "reasoning"), ("content", "content")):
+                        fragment = delta.get(key)
+                        if isinstance(fragment, str) and fragment:
+                            if kind == "content":
+                                content_parts.append(fragment)
+                            await self._on_delta(kind, fragment)
+                response_data["choices"] = [{
+                    "message": {"content": "".join(content_parts)}, "finish_reason": finish_reason,
+                }]
+                return httpx.Response(
+                    response.status_code,
+                    json=response_data,
+                    headers=_decoded_response_headers(response.headers, json_body=True),
+                    request=response.request,
+                )
+        except httpx.HTTPError as exc:
+            raise ModelProviderTransientError(
+                f"model provider stream failed: {exc.__class__.__name__}"
+            ) from exc
+
+
+def _decoded_response_headers(
+    headers: httpx.Headers, *, json_body: bool = False,
+) -> dict[str, str]:
+    # HTTPX already decoded the provider body; rebuilt content has new framing.
+    retained = {
+        name: value
+        for name, value in headers.items()
+        if name.lower() not in {"content-encoding", "content-length", "transfer-encoding"}
+    }
+    if json_body:
+        retained["content-type"] = "application/json"
+    return retained
+
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
     raw = response.headers.get("retry-after")
@@ -330,7 +464,10 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
 
 def _response_json(response: httpx.Response) -> dict[str, Any]:
     if response.is_error:
-        raise AIProviderResponseError(f"model provider returned HTTP {response.status_code}")
+        raise AIProviderResponseError(
+            f"model provider returned HTTP {response.status_code}",
+            status_code=response.status_code,
+        )
     try:
         payload = response.json()
     except ValueError as exc:

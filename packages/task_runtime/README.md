@@ -36,6 +36,8 @@ Task Event delivery is independent from Celery broker and Hot Cache Redis. Healt
 
 The Redis consumer uses a consumer group with `XAUTOCLAIM` before reading fresh entries. Database scheduling commits before `XACK`; consumer loss therefore replays an event, while PostgreSQL wake idempotency prevents duplicate state transitions.
 
+The runtime execution owner closes the remaining lost-dispatch gap using TaskRun events and ExecutionEnvelope deadlines. This package retains the durable TaskRun event and atomic claim primitives; it does not read execution-control storage directly.
+
 The scheduler deliberately owns lifecycle/relevance/claim semantics, not domain composition. It does not instantiate model/tool providers. A queued TaskRun is executable intent; `apps.worker` maps the durable queued event to a coarse-grained Role task and injects the domain Role handler into `QueuedRoleExecutor`.
 
 ## Delegation and execution envelopes

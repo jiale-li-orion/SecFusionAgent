@@ -23,6 +23,7 @@ NOW = datetime(2026, 10, 7, 8, 30, tzinfo=UTC)
 async def test_world_overview_exposes_live_product_data_plane_projection(monkeypatch) -> None:
     import apps.api.routes.world as world_route
 
+    measurement_time = datetime.now(UTC)
     categories = {
         name: {"healthy": 1, "degraded": 0, "blocked": 0}
         for name in (
@@ -38,7 +39,7 @@ async def test_world_overview_exposes_live_product_data_plane_projection(monkeyp
     }
     live_payload: dict[str, object] = {
         "schema_version": "1",
-        "generated_at": NOW.isoformat(),
+        "generated_at": measurement_time.isoformat(),
         "source_health": {
             "counts": {"healthy": 8, "degraded": 0, "blocked": 0},
             "healthy_rate": 1.0,
@@ -91,7 +92,8 @@ async def test_world_overview_exposes_live_product_data_plane_projection(monkeyp
         },
     }
 
-    async def fake_data_plane_status() -> dict[str, object]:
+    async def fake_data_plane_status(*, operational: bool = False) -> dict[str, object]:
+        assert operational
         return live_payload
 
     world_route._world_overview_cache = None
@@ -102,7 +104,7 @@ async def test_world_overview_exposes_live_product_data_plane_projection(monkeyp
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["generated_at"] == NOW.isoformat().replace("+00:00", "Z")
+    assert payload["generated_at"] == measurement_time.isoformat().replace("+00:00", "Z")
     assert set(payload["windows"]) >= {"1h", "6h", "24h", "168h"}
     assert payload["source_health"]["healthy"] >= 0
     assert {item["category"] for item in payload["categories"]} >= {
@@ -187,11 +189,16 @@ async def test_world_hot_exposes_ranked_product_safe_hot_bug_view(monkeypatch) -
     app = create_app()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
         response = await http.get("/api/v1/world/hot?limit=5")
-        detail = await http.get(
-            "/api/v1/world/hot/nvd-cves-2/CVE-2026-42424"
-        )
+        beyond = await http.get("/api/v1/world/hot?limit=5&offset=1")
+        search = await http.get("/api/v1/world/hot/search?q=CVE-2026-42424")
+        invalid_search = await http.get("/api/v1/world/hot/search?q=42424")
+        detail = await http.get("/api/v1/world/hot/nvd-cves-2/CVE-2026-42424")
 
     assert response.status_code == 200
+    assert beyond.status_code == 200
+    assert beyond.json()["resident_total"] == 1
+    assert beyond.json()["offset"] == 1
+    assert beyond.json()["items"] == []
     item = response.json()["items"][0]
     assert item["cve_id"] == "CVE-2026-42424"
     assert item["cvss_score"] == 9.8
@@ -199,12 +206,74 @@ async def test_world_hot_exposes_ranked_product_safe_hot_bug_view(monkeypatch) -
     assert item["access_count"] == 1.0
     assert item["priority_signals"] == ["critical_severity"]
     assert "raw_payload" not in item
+    assert search.status_code == 200, search.text
+    assert search.json()["query"] == "CVE-2026-42424"
+    assert search.json()["items"][0]["cve_id"] == "CVE-2026-42424"
+    assert invalid_search.status_code == 422
     assert detail.status_code == 200, detail.text
     detail_item = detail.json()
     assert detail_item["external_object_id"] == "CVE-2026-42424"
     assert detail_item["pinned"] is True
     assert detail_item["access_count"] == 1.0
     assert "raw_payload" not in detail.text
+
+
+@pytest.mark.asyncio
+async def test_world_incident_watch_filters_general_news(monkeypatch) -> None:
+    from typing import Any, cast
+
+    from fakeredis.aioredis import FakeRedis
+
+    import apps.api.routes.world as world_route
+    from packages.intelligence.incident.contracts import IncidentCandidate, SignalItem
+    from packages.sources.contracts import SourceRole
+
+    client = FakeRedis()
+    examples = [
+        ("reported", "blockbeats-newsflash", "韩国五大商业银行遭黑客攻击, 三家出现客户信息泄露"),
+        ("finance", "blockbeats-newsflash", "Soda Labs完成300万美元种子轮融资"),
+        ("advice", "bleepingcomputer-news", "Ransomware has a new target. Is your backup ready?"),
+    ]
+    for identifier, source_id, title in examples:
+        signal = SignalItem(
+            signal_id=f"signal-{identifier}",
+            acquisition_run_id="run-1",
+            source_id=source_id,
+            source_role=SourceRole.SIGNAL,
+            source_family=source_id,
+            external_object_id=identifier,
+            observed_at=NOW,
+            content_hash=identifier,
+            title=title,
+            canonical_url=f"https://example.invalid/{identifier}",
+            raw_payload={"private": "not exposed"},
+        )
+        candidate = IncidentCandidate(
+            candidate_id=f"candidate-{identifier}",
+            incident_type="security-incident",
+            signal_ids=[signal.signal_id],
+            last_material_change=NOW,
+        )
+        await client.set(f"incident:signal:{signal.signal_id}", signal.model_dump_json())
+        await client.set(f"incident:cluster:{candidate.candidate_id}", candidate.model_dump_json())
+
+    monkeypatch.setattr(world_route.Redis, "from_url", lambda *_args, **_kwargs: cast(Any, client))
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app()), base_url="http://test"
+    ) as http:
+        response = await http.get("/api/v1/world/incident-candidates?limit=2")
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["total"] == 1
+    assert payload["unfiltered_total"] == 3
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["candidate_id"] == "candidate-reported"
+    assert payload["items"][0]["promotion_state"] == "candidate"
+    assert payload["items"][0]["source_id"] == "blockbeats-newsflash"
+    assert payload["items"][0]["signal_id"] == "signal-reported"
+    assert payload["items"][0]["source_role"] == "signal"
+    assert "raw_payload" not in response.text
 
 
 @pytest.mark.asyncio
@@ -261,3 +330,99 @@ async def test_world_knowledge_changes_expose_durable_revision_coordinates() -> 
         assert item["committed_at"]
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_world_snapshot_returns_immediately_while_one_refresh_runs(monkeypatch) -> None:
+    import asyncio
+    from threading import Event
+    from time import monotonic
+
+    import apps.api.routes.world as world_route
+
+    previous_cache = world_route._world_overview_cache
+    previous_refresh = world_route._world_overview_refresh
+    old = {"generated_at": datetime.now(UTC).isoformat()}
+    fresh_time = datetime.now(UTC).isoformat()
+    started, finish = Event(), Event()
+    calls = 0
+
+    def slow_refresh():
+        nonlocal calls
+        calls += 1
+        started.set()
+        assert finish.wait(timeout=2)
+        return {"generated_at": fresh_time}
+
+    monkeypatch.setattr(world_route, "_aggregate_overview", slow_refresh)
+    world_route._world_overview_cache = (monotonic() - 16, old)
+    world_route._world_overview_refresh = None
+    try:
+        assert await asyncio.wait_for(world_route._live_overview_payload(), 0.1) is old
+        assert await asyncio.to_thread(started.wait, 0.5)
+        assert await asyncio.wait_for(world_route._live_overview_payload(), 0.1) is old
+        assert calls == 1
+        finish.set()
+        assert world_route._world_overview_refresh is not None
+        await world_route._world_overview_refresh
+        assert (await world_route._live_overview_payload())["generated_at"] == fresh_time
+    finally:
+        finish.set()
+        world_route._world_overview_cache = previous_cache
+        world_route._world_overview_refresh = previous_refresh
+
+
+@pytest.mark.asyncio
+async def test_world_overview_refreshes_old_measurement_even_if_just_cached(monkeypatch) -> None:
+    from time import monotonic
+
+    import apps.api.routes.world as world_route
+
+    previous_cache = world_route._world_overview_cache
+    previous_refresh = world_route._world_overview_refresh
+    fresh = {"generated_at": datetime.now(UTC).isoformat()}
+    monkeypatch.setattr(world_route, "_aggregate_overview", lambda: fresh)
+    world_route._world_overview_cache = (monotonic(), {"generated_at": NOW.isoformat()})
+    world_route._world_overview_refresh = None
+    try:
+        assert await world_route._live_overview_payload() is fresh
+    finally:
+        world_route._world_overview_cache = previous_cache
+        world_route._world_overview_refresh = previous_refresh
+
+
+@pytest.mark.asyncio
+async def test_world_overview_timeout_does_not_serve_old_snapshot_or_cancel_shared_read(
+    monkeypatch,
+) -> None:
+    import asyncio
+    from time import monotonic
+
+    from fastapi import HTTPException
+
+    import apps.api.routes.world as world_route
+
+    previous_cache = world_route._world_overview_cache
+    previous_refresh = world_route._world_overview_refresh
+    finish = asyncio.Event()
+
+    async def slow_refresh():
+        await finish.wait()
+        return {"generated_at": datetime.now(UTC).isoformat()}
+
+    monkeypatch.setattr(world_route, "_refresh_overview_payload", slow_refresh)
+    monkeypatch.setattr(world_route, "_WORLD_OVERVIEW_READ_TIMEOUT_SECONDS", 0.01)
+    world_route._world_overview_cache = (monotonic(), {"generated_at": NOW.isoformat()})
+    world_route._world_overview_refresh = None
+    try:
+        with pytest.raises(HTTPException) as failure:
+            await world_route._live_overview_payload()
+        assert failure.value.status_code == 503
+        assert world_route._world_overview_refresh is not None
+        assert not world_route._world_overview_refresh.done()
+    finally:
+        finish.set()
+        if world_route._world_overview_refresh is not None:
+            await world_route._world_overview_refresh
+        world_route._world_overview_cache = previous_cache
+        world_route._world_overview_refresh = previous_refresh

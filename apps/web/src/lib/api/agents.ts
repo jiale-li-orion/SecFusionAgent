@@ -1,16 +1,20 @@
+import { productFetch } from './request'
+
 export async function listAgentTasks(input: {
   roleId?: string
   status?: string
   caseId?: string
   limit?: number
+  cursor?: string
 } = {}): Promise<AgentTaskPage> {
   const params = new URLSearchParams()
   if (input.roleId) params.set('role_id', input.roleId)
   if (input.status) params.set('status', input.status)
   if (input.caseId) params.set('case_id', input.caseId)
   params.set('limit', String(input.limit ?? 72))
-  const response = await fetch(`/api/v1/tasks?${params.toString()}`)
-  if (!response.ok) throw new Error(`Task list unavailable (${response.status})`)
+  if (input.cursor) params.set('cursor', input.cursor)
+  const response = await productFetch(`/api/v1/tasks?${params.toString()}`)
+  if (!response.ok) throw new Error(`Task list read failed (${response.status})`)
   return response.json() as Promise<AgentTaskPage>
 }
 
@@ -29,10 +33,16 @@ export type AgentRoleRuntime = {
 }
 
 export type AgentTaskSummary = {
+  goal?: string | null
+  target_label?: string | null
+  target_refs?: string[]
+  session_id?: string | null
   run_id: string
+  request_id: string | null
   task_kind: string
   case_id: string | null
   parent_run_id: string | null
+  predecessor_run_id: string | null
   role_id: string
   role_version: string
   status: string
@@ -102,18 +112,34 @@ export type AgentRuntimeOverview = {
 export type AgentTaskPage = {
   generated_at: string
   items: AgentTaskSummary[]
+  next_cursor: string | null
+  has_more: boolean
 }
 
 export type AgentTaskDetail = {
   task: AgentTaskSummary
   parent: AgentTaskSummary | null
+  predecessor: AgentTaskSummary | null
   children: AgentTaskSummary[]
   events: Array<{
     event_id: string
     seq: number
     event_type: string
+    detail_code: string | null
     producer: string
     emitted_at: string
+  }>
+  perceptions: Array<{
+    perception_event_id: string
+    operation: string
+    target_object_id: string | null
+    query_text: string | null
+    operators: string[]
+    evidence_refs: string[]
+    status: string
+    failure_class: string | null
+    started_at: string
+    finished_at: string
   }>
   capabilities: AgentCapabilityActivity[]
   budget: {
@@ -133,19 +159,67 @@ export type AgentTaskDetail = {
     materialized_capability_view_refs: string[]
     percept_refs: string[]
     materialized_ref_set_digest: string
+    fragments: Array<{ kind: string | null; source_ref: string | null; selection_reason: string | null; trust_class: string | null; disclosure_level: string | null }>
     created_at: string
   }>
+  model_attempts: Array<{
+    model_request_id: string
+    model_attempt_id: string
+    purpose: string
+    prompt_revision: string
+    requested_model: string
+    actual_model: string
+    status: string
+    ordinal: number
+    latency_ms: number | null
+    input_tokens: number | null
+    output_tokens: number | null
+    total_tokens: number | null
+    reasoning_tokens: number | null
+    usage_source: string
+    budget_settlement: string | null
+    budget_committed_model_tokens: number | null
+    started_at: string
+  }>
+  context: {
+    context_id: string
+    context_revision: number
+    parent_context_id: string | null
+    role_ref: string
+    case_ref: string | null
+    knowledge_revision: number | null
+    evidence_refs: string[]
+    object_refs: string[]
+    relation_refs: string[]
+    retrieval_invocation_refs: string[]
+    query_intent: {
+      original_text: string
+      targets: string[]
+      requested_predicates: string[]
+      comparison_dimensions: string[]
+      time_scope: string | null
+      evidence_requirements: string[]
+      candidate_subquestions: string[]
+      search_phrases: string[]
+      compiled_queries?: string[]
+      query_revision: string
+    } | null
+    query_intent_model_ref: string | null
+    policy_context_ref: string
+    capability_envelope_ref: string
+    budget_ref: string
+  } | null
 }
 
 export async function getAgentRuntime(): Promise<AgentRuntimeOverview> {
-  const response = await fetch('/api/v1/agents/runtime?task_limit=72')
-  if (!response.ok) throw new Error(`Agent runtime unavailable (${response.status})`)
+  const response = await productFetch('/api/v1/agents/runtime?task_limit=72')
+  if (!response.ok) throw new Error(`Agent runtime read failed (${response.status})`)
   return response.json() as Promise<AgentRuntimeOverview>
 }
 
 export async function getAgentTask(runId: string): Promise<AgentTaskDetail> {
-  const response = await fetch(`/api/v1/tasks/${encodeURIComponent(runId)}`)
-  if (!response.ok) throw new Error(response.status === 404 ? 'Task not found' : `Task unavailable (${response.status})`)
+  const response = await productFetch(`/api/v1/tasks/${encodeURIComponent(runId)}`)
+  if (!response.ok) throw new Error(response.status === 404 ? 'Task not found' : `Task read failed (${response.status})`)
   return response.json() as Promise<AgentTaskDetail>
 }
 
@@ -219,58 +293,32 @@ export type AgentLearningOverview = {
   completed_trajectory_count: number
 }
 
-export type AgentControlledProofCase = {
-  case_id: string
-  subsystem: string | null
-  metrics: Record<string, number>
-  diagnostics: Record<string, unknown>
-  task_run_ids: string[]
-  evidence_refs: string[]
-  capability_invocation_ids: string[]
-}
-
-export type AgentControlledProof = {
-  schema_version: string
-  benchmark_run_id: string
-  deployment_revision_id: string
-  suite_ref: string
-  execution_mode: string
-  scope: string
-  cases: AgentControlledProofCase[]
-}
-
 export async function getAgentLearning(): Promise<AgentLearningOverview> {
-  const response = await fetch('/api/v1/agents/learning')
-  if (!response.ok) throw new Error(`Agent learning unavailable (${response.status})`)
+  const response = await productFetch('/api/v1/agents/learning')
+  if (!response.ok) throw new Error(`Agent learning read failed (${response.status})`)
   return response.json() as Promise<AgentLearningOverview>
 }
 
 export async function getAgentSkills(): Promise<ProductSkill[]> {
-  const response = await fetch('/api/v1/agents/skills')
-  if (!response.ok) throw new Error(`Agent skills unavailable (${response.status})`)
+  const response = await productFetch('/api/v1/agents/skills')
+  if (!response.ok) throw new Error(`Agent skills read failed (${response.status})`)
   return response.json() as Promise<ProductSkill[]>
 }
 
 export async function getAgentSkill(skillRef: string): Promise<ProductSkill> {
-  const response = await fetch(`/api/v1/agents/skills/${encodeURIComponent(skillRef)}`)
-  if (!response.ok) throw new Error(response.status === 404 ? 'Skill not found' : `Agent skill unavailable (${response.status})`)
+  const response = await productFetch(`/api/v1/agents/skills/${encodeURIComponent(skillRef)}`)
+  if (!response.ok) throw new Error(response.status === 404 ? 'Skill not found' : `Agent skill read failed (${response.status})`)
   return response.json() as Promise<ProductSkill>
 }
 
 export async function getAgentExperiences(): Promise<ProductExperience[]> {
-  const response = await fetch('/api/v1/agents/experiences')
-  if (!response.ok) throw new Error(`Agent experiences unavailable (${response.status})`)
+  const response = await productFetch('/api/v1/agents/experiences')
+  if (!response.ok) throw new Error(`Agent experiences read failed (${response.status})`)
   return response.json() as Promise<ProductExperience[]>
 }
 
 export async function getAgentExperience(experienceRef: string): Promise<ProductExperience> {
-  const response = await fetch(`/api/v1/agents/experiences/${encodeURIComponent(experienceRef)}`)
-  if (!response.ok) throw new Error(response.status === 404 ? 'Experience not found' : `Agent experience unavailable (${response.status})`)
+  const response = await productFetch(`/api/v1/agents/experiences/${encodeURIComponent(experienceRef)}`)
+  if (!response.ok) throw new Error(response.status === 404 ? 'Experience not found' : `Agent experience read failed (${response.status})`)
   return response.json() as Promise<ProductExperience>
-}
-
-export async function getAgentControlledProof(): Promise<AgentControlledProof> {
-  const response = await fetch('/api/v1/agents/proof')
-  if (!response.ok) throw new Error(`Agent controlled proof unavailable (${response.status})`)
-  return response.json() as Promise<AgentControlledProof>
 }

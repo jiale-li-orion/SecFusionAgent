@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from re import fullmatch
 from typing import Protocol, cast
 
 from pydantic import BaseModel, Field, JsonValue
@@ -18,11 +19,14 @@ from packages.investigation.runtime.contracts import (
     InvestigationPlannerDecision,
     PerceptionAction,
     StatePatchAction,
+    StopAction,
+    WaitAction,
 )
 from packages.investigation.skills.contracts import SkillDisclosureLevel
 from packages.investigation.skills.materialize import materialize_skill_selection
 from packages.investigation.skills.resolver import SkillResolutionContext, SkillResolver
 from packages.investigation.skills.service import SkillStore
+from packages.runtime.read import budget_limits
 from packages.shared.model_provider import ModelProvider
 from packages.task_runtime.context.contracts import ContextRefresh
 from packages.task_runtime.context.materializer import (
@@ -90,6 +94,113 @@ class NullPromptAssemblyRecorder:
         del session, assembly, context_manifest_ref
 
 
+class SourceInvestigationPlannerDecision(BaseModel):
+    """Non-vulnerability objects use local perception and the existing M4 state gate."""
+
+    action: PerceptionAction | StatePatchAction | WaitAction | StopAction = Field(
+        discriminator="kind"
+    )
+    decision_note: str | None = None
+
+
+_SOURCE_EVIDENCE_GUIDANCE = MaterializedFragment.build(
+    kind="source_investigation_guidance",
+    source_ref="runtime-guidance:source-investigation-v6",
+    source_revision="source-investigation-v6",
+    trust_class=FragmentTrustClass.RUNTIME_CONTROL,
+    cache_class=FragmentCacheClass.TASK_STABLE,
+    content={
+        "instruction": (
+            "Investigate the user's actual question, not every available object attribute. "
+            "For a repository/security/relationship investigation, language, license, stars "
+            "and timestamps alone do not answer the question. Start with TRACE on the "
+            "bound object: it follows both incoming and outgoing relations, whereas EXPAND "
+            "only follows outgoing relations. Inspect relevant linked advisories, pull "
+            "requests, releases or packages using the visible relation source/target object_id "
+            "(the linked object may be the source of an incoming edge). Perception relations "
+            "carry navigation coordinates; its evidence handles support the association. "
+            "Do not discard an edge merely because its relation candidate has no inline "
+            "evidence_ref; use the accompanying evidence candidates. Then SEARCH for a short "
+            "project name alone (for example the repository basename, not owner/name), or "
+            "incident name to find material beyond those edges. SEARCH reads indexed "
+            "documents using an AND query: adding many security keywords can hide relevant "
+            "passages. It does not read the live web; do not claim an external search occurred. "
+            "If the EvidenceNeed asks for current primary or authority evidence missing "
+            "from the local index, use OBSERVE_EXTERNAL for one registered source listed "
+            "in official_external_observation. Bind target.object_id to this task's object, "
+            "set exactly one target.source_ids entry, and set target.query_text to a "
+            "known URL on that source or a focused document title/query. The runtime "
+            "reads the bounded source index when query_text is not a URL. Read the "
+            "returned excerpt, canonical URL, source role and promoted evidence_ref; "
+            "record only what the source actually supports. A no-match result does not "
+            "prove absence and should lead to a different relevant source or an open gap. "
+            "For a bound GitHub development object, use the registered GitHub external "
+            "observation when current issue, pull request, commit or release evidence is "
+            "needed. Supply the exact same-repository URL if a linked record is the "
+            "target; a pull request read includes changed-file patches. Distinguish code "
+            "changes actually visible in the patch from claims in a title or description. "
+            "To verify whether a fix commit entered a published release tag, read an "
+            "exact same-repository /compare/<commit-sha>...<release-tag> URL; only an "
+            "ahead/identical comparison after a published release lookup establishes that "
+            "commit ancestry. It does not establish which artifact is deployed. "
+            "A pull request title is a lead, not proof of a vulnerability or a fix. "
+            "For source/document questions, prioritize the requested passages and comparison "
+            "dimensions. INSPECT returns at most eight document chunks at a time; when "
+            "the Percept says more_document_chunks, inspect the same object with "
+            "target.document_offset set to the reported offset, or SEARCH for a focused "
+            "section. Persist question-relevant supported subfindings as soon as their "
+            "citable passages are available, batching related findings into one StatePatch "
+            "with multiple operations instead of spending one model call per metadata field. "
+            "Do not wait until every target or comparison dimension is covered before "
+            "recording a supported fact. Leave resolves_need_id empty until the whole "
+            "EvidenceNeed is satisfied, including requested relationships, conflicts and "
+            "external context. Recording object metadata does not resolve those dimensions. "
+            "Write findings as readable sentences with the actual object name; use stable "
+            "IDs in target_ref, not in the prose. Use the question's language. Use only "
+            "evidence_refs visible in the Percepts. For a retrieved document, use "
+            "target_ref='object:<candidate.object_id>' and attribute the finding to that "
+            "document (for example, the paper reports X); its evidence supports the source "
+            "document, not an independently verified assertion about the Case repository. "
+            "For relation evidence, use a supported endpoint object. If a relevant search "
+            "hit has no evidence_ref, INSPECT its object_id to check the source before "
+            "declaring it uncitable. A source's silence "
+            "is not proof of a negative "
+            "fact. If coverage remains incomplete after a focused search, record each "
+            "material gap as an unknown StatePatch without evidence_refs or resolves_need_id, "
+            "then WAIT or STOP. Do not repeat the same inspection or claim all questions "
+            "are resolved because no conflict has yet been recorded."
+            " StatePatch target_ref accepts only object:<id> or incident:<id>, never "
+            "relation:<id>. When resolution_deferred appears, partial findings were saved "
+            "but the EvidenceNeed remains open; seek the missing source role or independent "
+            "source instead of resubmitting the same resolution. "
+            "When state_patch_rejected appears, correct the rejected "
+            "operation using the retained source evidence instead of repeating it."
+        )
+    },
+)
+
+
+_DELEGATION_RECOVERY_GUIDANCE = MaterializedFragment.build(
+    kind="delegation_recovery_guidance",
+    source_ref="runtime-guidance:delegation-recovery-v1",
+    source_revision="delegation-recovery-v1",
+    trust_class=FragmentTrustClass.RUNTIME_CONTROL,
+    cache_class=FragmentCacheClass.TASK_STABLE,
+    content={
+        "instruction": (
+            "The delegated enrichment child ended without completing. Its failure is not "
+            "evidence that the investigated claim is false or that the parent task is "
+            "finished. Read the child status and stop reason in the latest Percept. Do not "
+            "delegate the same target and dimensions again. Inspect existing canonical "
+            "evidence or choose another registered source through the permitted external "
+            "observation capability. Preserve supported partial findings through the State "
+            "Gate. If no permitted route can resolve the EvidenceNeed, record the remaining "
+            "gap as unknown and stop with a specific short reason."
+        )
+    },
+)
+
+
 class ModelInvestigationPlanner:
     def __init__(
         self,
@@ -101,8 +212,11 @@ class ModelInvestigationPlanner:
         skill_store: SkillStore | None = None,
         capability_context_provider: PlannerCapabilityContextProvider | None = None,
         prompt_assembly_recorder: PromptAssemblyRecorder | None = None,
+        model_token_reservation_per_attempt: int = 32768,
         stream_name: str = "secfusion:task-events",
     ) -> None:
+        if model_token_reservation_per_attempt < 1:
+            raise ValueError("model token reservation must be positive")
         self._session_factory = session_factory
         self._provider = provider
         self._materializer = materializer
@@ -112,6 +226,7 @@ class ModelInvestigationPlanner:
             capability_context_provider or EmptyPlannerCapabilityContextProvider()
         )
         self._prompt_assembly_recorder = prompt_assembly_recorder or NullPromptAssemblyRecorder()
+        self._model_token_reservation_per_attempt = model_token_reservation_per_attempt
         self._stream_name = stream_name
 
     async def next_action(self, frame: InvestigationFrame) -> InvestigationAction:
@@ -121,12 +236,18 @@ class ModelInvestigationPlanner:
         )
         async with self._session_factory() as session, session.begin():
             manifest = await get_task_context(session, frame.task_run_id)
+            limits = await budget_limits(session, manifest.budget_ref)
+            model_budget_available = (
+                limits is not None
+                and int(limits.get("model_tokens", "0"))
+                >= self._model_token_reservation_per_attempt
+            )
             context_fragments = await materialize_investigation_context_fragments(
                 session,
                 manifest,
             )
-            object_ref_aliases = _visible_object_ref_aliases(context_fragments)
-            object_types = _object_types(context_fragments)
+            object_types = _task_target_types(context_fragments, frame.state.targets)
+            source_task = object_types != ["Vulnerability"]
             role = canonical_roles()["InvestigationRole"]
             selection = await self._skill_resolver.resolve(
                 session,
@@ -173,7 +294,25 @@ class ModelInvestigationPlanner:
                 disclosure_level=SkillDisclosureLevel.PROCEDURE,
                 store=self._skill_store,
             )
-            ephemeral = _percept_fragments(frame.last_percept)
+            # A gate rejection is the latest feedback, but is not a source Percept in
+            # recent_percepts. Keep it alongside the evidence needed to correct the patch.
+            percepts = list(frame.recent_percepts)
+            if frame.last_percept is not None and all(
+                item.percept_id != frame.last_percept.percept_id for item in percepts
+            ):
+                percepts.append(frame.last_percept)
+            delegation_failed = any(
+                item.startswith("delegated_enrichment_")
+                for percept in percepts
+                for item in percept.unresolved
+            )
+            ephemeral = [
+                fragment
+                for percept in percepts
+                if percept is not None
+                for fragment in _percept_fragments(percept)
+            ]
+            object_ref_aliases = _visible_object_ref_aliases([*context_fragments, *ephemeral])
             assembly = await materialize_investigation_prompt(
                 session,
                 task_run_id=frame.task_run_id,
@@ -181,10 +320,16 @@ class ModelInvestigationPlanner:
                 disclosure_fragments=[
                     *capability_context.disclosure_fragments,
                     *skill_fragments,
+                    *([_SOURCE_EVIDENCE_GUIDANCE] if source_task else []),
+                    *([_DELEGATION_RECOVERY_GUIDANCE] if delegation_failed else []),
                 ],
                 additional_dynamic_fragments=capability_context.dynamic_fragments,
                 ephemeral_fragments=ephemeral,
-                runtime_disclosure_refs=capability_context.runtime_disclosure_refs,
+                runtime_disclosure_refs=(
+                    capability_context.runtime_disclosure_refs
+                    | ({_SOURCE_EVIDENCE_GUIDANCE.source_ref} if source_task else set())
+                    | ({_DELEGATION_RECOVERY_GUIDANCE.source_ref} if delegation_failed else set())
+                ),
                 percept_refs=[item.source_ref for item in ephemeral],
                 execution_profile_revision=capability_context.execution_profile_revision,
             )
@@ -194,20 +339,30 @@ class ModelInvestigationPlanner:
                 context_manifest_ref=f"context:{manifest.context_id}",
             )
 
+        prompt_revision = (
+            "investigation-model-v4-source" if source_task else "investigation-model-v1"
+        )
         request = assembly.to_model_request()
         request = request.model_copy(
             update={
                 "metadata": {
                     **request.metadata,
                     "model_purpose": "m5.investigation_plan",
-                    "prompt_revision": "investigation-model-v1",
+                    "prompt_revision": prompt_revision,
                     "request_owner_ref": f"task-run:{frame.task_run_id}",
                     "execution_id": assembly.execution_id,
                     "task_run_id": assembly.task_run_id,
                     "case_id": frame.state.case_id,
                     "prompt_assembly_id": assembly.assembly_id,
                     "budget_ref": manifest.budget_ref,
-                    "planner": "investigation-model-v1",
+                    **(
+                        {
+                            "model_token_reservation": self._model_token_reservation_per_attempt,
+                        }
+                        if model_budget_available
+                        else {}
+                    ),
+                    "planner": prompt_revision,
                     "iteration": frame.iteration,
                     "selected_need_id": (
                         frame.selected_need.need_id if frame.selected_need is not None else None
@@ -217,9 +372,14 @@ class ModelInvestigationPlanner:
                 }
             }
         )
-        decision = await self._provider.generate_structured(
-            request,
-            InvestigationPlannerDecision,
+        response_model = (
+            InvestigationPlannerDecision
+            if "Vulnerability" in object_types
+            else SourceInvestigationPlannerDecision
+        )
+        decision = cast(
+            InvestigationPlannerDecision | SourceInvestigationPlannerDecision,
+            await self._provider.generate_structured(request, response_model),
         )
         return _normalize_action(
             decision.action,
@@ -231,10 +391,15 @@ class ModelInvestigationPlanner:
         )
 
 
-def _object_types(fragments: list[MaterializedFragment]) -> list[str]:
+def _task_target_types(
+    fragments: list[MaterializedFragment], target_object_ids: list[str]
+) -> list[str]:
     result: set[str] = set()
+    targets = set(target_object_ids)
     for fragment in fragments:
         if fragment.kind != "knowledge_object" or not isinstance(fragment.content, dict):
+            continue
+        if fragment.content.get("object_id") not in targets:
             continue
         object_type = fragment.content.get("object_type")
         if isinstance(object_type, str) and object_type:
@@ -310,7 +475,7 @@ def _normalize_action(
     if isinstance(action, DelegationAction):
         identity = sha256(
             (
-                f"{frame.task_run_id}|{frame.iteration}|{assembly_hash}|"
+                f"{frame.task_run_id}|"
                 f"{action.request.target_object_id}|{action.request.cve_id}|"
                 f"{','.join(sorted(action.request.required_dimensions))}"
             ).encode()
@@ -318,6 +483,17 @@ def _normalize_action(
         return DelegationAction(
             request=action.request.model_copy(update={"delegation_id": f"delegation:{identity}"})
         )
+    if isinstance(action, (StopAction, WaitAction)):
+        # The model may put a paragraph in `reason`, but TaskRun stores a bounded
+        # machine-readable stop code. Prose belongs in its decision note and Case state.
+        reason = action.reason.strip()
+        if fullmatch(r"[a-z][a-z0-9_.:-]{0,89}", reason) is None:
+            reason = (
+                "planner_stop_unstructured_reason"
+                if isinstance(action, StopAction)
+                else "waiting_for_evidence"
+            )
+        return action.model_copy(update={"reason": reason})
     return action
 
 

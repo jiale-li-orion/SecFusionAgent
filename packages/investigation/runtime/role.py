@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -10,7 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from packages.intelligence.retrieval.validation import current_knowledge_revision
 from packages.investigation.cases.service import CaseService
 from packages.investigation.perception.audit import PerceptionAuditService
-from packages.investigation.perception.contracts import Percept
+from packages.investigation.perception.contracts import (
+    EvidenceTarget,
+    Percept,
+    PerceptionOperation,
+    PerceptionRequest,
+    PerceptionTarget,
+)
 from packages.investigation.perception.planner import PerceptionPlanner
 from packages.investigation.perception.runtime import PerceptionRuntime
 from packages.investigation.runtime.contracts import (
@@ -26,8 +33,14 @@ from packages.investigation.runtime.contracts import (
     WaitAction,
 )
 from packages.investigation.runtime.tasks import InvestigationTaskDesiredState
-from packages.investigation.state.contracts import EvidenceNeedStatus
-from packages.investigation.state.service import InvestigationStateService
+from packages.investigation.state.contracts import EvidenceNeedStatus, InvestigationState
+from packages.investigation.state.service import (
+    EvidenceNeedResolutionRejected,
+    InvestigationStateService,
+    StatePatchRejected,
+)
+from packages.runtime.read import budget_limits, model_request_count
+from packages.shared.model_provider import ModelProviderResponseError
 from packages.task_runtime.context.contracts import ContextRefresh
 from packages.task_runtime.context.service import refresh_context
 from packages.task_runtime.contracts.dependencies import task_dependency_reason
@@ -74,7 +87,7 @@ class InvestigationRoleRuntime:
         case_service: CaseService | None = None,
         execution_boundary: InvestigationExecutionBoundary | None = None,
         stream_name: str = "secfusion:task-events",
-        max_iterations: int = 8,
+        max_iterations: int = 64,
         no_progress_limit: int = 2,
         now: Callable[[], datetime] | None = None,
     ) -> None:
@@ -106,11 +119,13 @@ class InvestigationRoleRuntime:
 
     async def _run_loop(self, run_id: str) -> InvestigationRoleOutcome:
         last_percept: Percept | None = None
-        seen_percept_signal: str | None = None
+        recent_percepts: list[Percept] = []
+        seen_percept_signals: set[str] = set()
         no_progress = 0
+        first_iteration, last_iteration = await self._iteration_window(run_id)
 
-        for iteration in range(1, self._max_iterations + 1):
-            frame = await self._load_frame(run_id, iteration, last_percept)
+        for iteration in range(first_iteration, last_iteration + 1):
+            frame = await self._load_frame(run_id, iteration, last_percept, recent_percepts)
             await self._refresh_context_for_frame(run_id, frame)
             completion = await self._completion(run_id, frame)
             if completion is not None:
@@ -119,29 +134,82 @@ class InvestigationRoleRuntime:
             if boundary is not None:
                 return boundary
 
-            before_revision = frame.state.case_revision
+            before_state = _state_progress_signature(frame.state)
             action = await self._planner.next_action(frame)
 
             if action.kind is InvestigationActionKind.PERCEIVE:
                 assert isinstance(action, PerceptionAction)
                 last_percept = await self._execute_perception(run_id, frame, action)
                 percept_signal = _percept_signal(last_percept)
-                if percept_signal == seen_percept_signal:
+                if percept_signal in seen_percept_signals:
                     no_progress += 1
                 else:
                     no_progress = 0
-                    seen_percept_signal = percept_signal
+                    seen_percept_signals.add(percept_signal)
+                    recent_percepts = [*recent_percepts, last_percept][-4:]
             elif action.kind is InvestigationActionKind.DELEGATE:
                 assert isinstance(action, DelegationAction)
-                return await self._delegate(run_id, frame, action, iteration)
+                delegated = await self._delegate(run_id, frame, action, iteration)
+                if isinstance(delegated, Percept):
+                    last_percept = delegated
+                    percept_signal = _percept_signal(delegated)
+                    if percept_signal in seen_percept_signals:
+                        no_progress += 1
+                    else:
+                        no_progress = 0
+                        seen_percept_signals.add(percept_signal)
+                        recent_percepts = [*recent_percepts, delegated][-4:]
+                else:
+                    return delegated
             elif action.kind is InvestigationActionKind.PATCH:
                 assert isinstance(action, StatePatchAction)
-                result = await self._apply_patch(run_id, frame, action)
-                last_percept = None
-                if result.state.case_revision > before_revision:
-                    no_progress = 0
-                else:
+                try:
+                    result = await self._apply_patch(run_id, frame, action)
+                except EvidenceNeedResolutionRejected as exc:
+                    # A source can support a finding without satisfying the stricter
+                    # contract for closing the whole question. Preserve the findings
+                    # through the normal State Gate, and leave the EvidenceNeed open.
+                    deferred = action.patch.model_copy(
+                        update={
+                            "patch_id": f"{action.patch.patch_id}:partial",
+                            "operations": [
+                                operation.model_copy(update={"resolves_need_id": None})
+                                for operation in action.patch.operations
+                            ],
+                        }
+                    )
+                    try:
+                        result = await self._apply_patch(
+                            run_id, frame, StatePatchAction(patch=deferred)
+                        )
+                    except StatePatchRejected as retry_exc:
+                        last_percept = _patch_rejection_percept(action.patch.patch_id, retry_exc)
+                        no_progress += 1
+                    else:
+                        await self._record_deferred_resolution(run_id, deferred.patch_id, exc)
+                        last_percept = Percept(
+                            percept_id=f"percept:resolution-deferred:{deferred.patch_id}",
+                            request_id=f"state-patch:{deferred.patch_id}",
+                            unresolved=[f"resolution_deferred:{exc}"],
+                        )
+                        if _state_progress_signature(result.state) != before_state:
+                            no_progress = 0
+                            seen_percept_signals.clear()
+                        else:
+                            no_progress += 1
+                except StatePatchRejected as exc:
+                    # The State Gate remains authoritative. Give the planner a bounded
+                    # correction opportunity instead of failing the whole TaskRun.
+                    last_percept = _patch_rejection_percept(action.patch.patch_id, exc)
                     no_progress += 1
+                else:
+                    last_percept = None
+                    if _state_progress_signature(result.state) != before_state:
+                        no_progress = 0
+                        recent_percepts = []
+                        seen_percept_signals.clear()
+                    else:
+                        no_progress += 1
             elif action.kind is InvestigationActionKind.WAIT:
                 assert isinstance(action, WaitAction)
                 if not _desired_state(frame).allow_wait:
@@ -169,23 +237,43 @@ class InvestigationRoleRuntime:
                 )
 
             if no_progress >= self._no_progress_limit:
-                refreshed = await self._load_frame(run_id, iteration, last_percept)
+                refreshed = await self._load_frame(
+                    run_id,
+                    iteration,
+                    last_percept,
+                    recent_percepts,
+                )
                 return await self._finish(
                     run_id,
                     refreshed,
                     TaskRunStatus.BLOCKED,
-                    "no_progress",
+                    _no_progress_stop_reason(last_percept),
                     iteration,
                 )
 
-        frame = await self._load_frame(run_id, self._max_iterations, last_percept)
+        frame = await self._load_frame(
+            run_id,
+            last_iteration,
+            last_percept,
+            recent_percepts,
+        )
         return await self._finish(
             run_id,
             frame,
             TaskRunStatus.BLOCKED,
             "budget_exhausted",
-            self._max_iterations,
+            last_iteration,
         )
+
+    async def _iteration_window(self, run_id: str) -> tuple[int, int]:
+        async with self._session_factory() as session:
+            manifest = await get_task_context(session, run_id)
+            limits = await budget_limits(session, manifest.budget_ref)
+            budget_turns = int(limits.get("agent_turns", "8")) if limits is not None else 8
+            used_turns = await model_request_count(
+                session, task_run_id=run_id, purpose="m5.investigation_plan"
+            )
+        return used_turns + 1, min(self._max_iterations, budget_turns)
 
     async def _execution_boundary(
         self,
@@ -259,6 +347,7 @@ class InvestigationRoleRuntime:
         run_id: str,
         iteration: int,
         last_percept: Percept | None,
+        recent_percepts: list[Percept] | None = None,
     ) -> InvestigationFrame:
         async with self._session_factory() as session, session.begin():
             contract = await get_task_contract_for_run(session, run_id)
@@ -285,6 +374,7 @@ class InvestigationRoleRuntime:
                 selected_need=selected,
                 iteration=iteration,
                 last_percept=last_percept,
+                recent_percepts=list(recent_percepts or []),
             )
 
     async def _refresh_context_for_frame(
@@ -296,9 +386,13 @@ class InvestigationRoleRuntime:
             manifest = await get_task_context(session, run_id)
             world_revision = await current_knowledge_revision(session)
             state_ref = f"case:{frame.state.case_id}@{frame.state.case_revision}"
+            discovered_evidence = (
+                frame.last_percept.evidence_handles if frame.last_percept is not None else []
+            )
             if (
                 manifest.knowledge_revision == world_revision
                 and manifest.investigation_state_ref == state_ref
+                and set(discovered_evidence).issubset(manifest.evidence_refs)
             ):
                 return
             refreshed = refresh_context(
@@ -307,6 +401,7 @@ class InvestigationRoleRuntime:
                     context_revision=manifest.context_revision + 1,
                     knowledge_revision=world_revision,
                     investigation_state_ref=state_ref,
+                    add_evidence_refs=discovered_evidence,
                     cache_hint=None,
                 ),
             )
@@ -407,17 +502,16 @@ class InvestigationRoleRuntime:
         frame: InvestigationFrame,
         action: DelegationAction,
         iteration: int,
-    ) -> InvestigationRoleOutcome:
-        if self._delegation_port is None:
-            return await self._finish(
-                run_id,
-                frame,
-                TaskRunStatus.BLOCKED,
-                "delegation_unavailable",
-                iteration,
-            )
+    ) -> InvestigationRoleOutcome | Percept:
         if action.request.target_object_id not in set(frame.state.targets):
             raise ValueError("delegated enrichment target escapes Investigation Case")
+        if self._delegation_port is None:
+            return Percept(
+                percept_id=f"percept:delegation-unavailable:{action.request.delegation_id}",
+                request_id=f"delegation:{action.request.delegation_id}",
+                target_refs=[action.request.target_object_id],
+                unresolved=["delegated_enrichment_unavailable"],
+            )
         result = await self._delegation_port.delegate_enrichment(
             parent_run_id=run_id,
             request=action.request,
@@ -436,6 +530,51 @@ class InvestigationRoleRuntime:
                 ),
                 stream_name=self._stream_name,
                 now=self._now(),
+            )
+        if result.child_status is TaskRunStatus.COMPLETED:
+            return await self._execute_perception(
+                run_id,
+                frame,
+                PerceptionAction(
+                    request=PerceptionRequest(
+                        request_id=f"post-delegation:{result.child_run_id}",
+                        operation=PerceptionOperation.INSPECT,
+                        target=PerceptionTarget(
+                            object_id=action.request.target_object_id,
+                            evidence_targets=[
+                                EvidenceTarget(
+                                    target_kind="object",
+                                    target_id=action.request.target_object_id,
+                                )
+                            ],
+                        ),
+                        desired_observation=(
+                            "Read current canonical evidence after enrichment completed"
+                        ),
+                    )
+                ),
+            )
+        if result.child_status in {
+            TaskRunStatus.BLOCKED,
+            TaskRunStatus.FAILED,
+            TaskRunStatus.CANCELLED,
+            TaskRunStatus.TIMED_OUT,
+        }:
+            # A failed enrichment is an observation about one route, not a verdict
+            # on the parent question. Give the planner a bounded chance to inspect
+            # retained evidence or choose another permitted source.
+            return Percept(
+                percept_id=f"percept:delegation:{result.child_run_id}:{result.child_status.value}",
+                request_id=f"delegation:{action.request.delegation_id}",
+                target_refs=[action.request.target_object_id],
+                unresolved=[
+                    f"delegated_enrichment_{result.child_status.value}",
+                    *(
+                        [f"child_stop_reason:{result.child_stop_reason}"]
+                        if result.child_stop_reason
+                        else []
+                    ),
+                ],
             )
         return await self._wait(
             run_id,
@@ -470,6 +609,23 @@ class InvestigationRoleRuntime:
                 now=self._now(),
             )
             return result
+
+    async def _record_deferred_resolution(
+        self, run_id: str, patch_id: str, reason: EvidenceNeedResolutionRejected
+    ) -> None:
+        async with self._session_factory() as session, session.begin():
+            run = await get_task_run(session, run_id)
+            await append_task_event(
+                session,
+                task_run_id=run_id,
+                event_type=TaskEventType.PROGRESS,
+                producer=self.ROLE_ID,
+                base_context_revision=run.base_context_revision,
+                payload_ref=f"evidence-need-resolution-deferred:{type(reason).__name__}",
+                idempotency_key=f"investigation-partial:{run_id}:{patch_id}",
+                stream_name=self._stream_name,
+                now=self._now(),
+            )
 
     async def _wait(
         self,
@@ -561,6 +717,11 @@ class InvestigationRoleRuntime:
             if run.status is not TaskRunStatus.RUNNING:
                 return
             error_type = type(exc).__name__
+            stop_reason = (
+                "model_provider_payment_required"
+                if isinstance(exc, ModelProviderResponseError) and exc.status_code == 402
+                else f"unexpected_runtime_error:{error_type}"
+            )
             await transition_task_run(
                 session,
                 run_id=run_id,
@@ -569,7 +730,7 @@ class InvestigationRoleRuntime:
                 idempotency_key=f"investigation-failed:{run_id}:{error_type}",
                 stream_name=self._stream_name,
                 producer=self.ROLE_ID,
-                stop_reason=f"unexpected_runtime_error:{error_type}",
+                stop_reason=stop_reason,
                 now=self._now(),
             )
 
@@ -608,15 +769,58 @@ def _desired_state(frame: InvestigationFrame) -> InvestigationTaskDesiredState:
     return InvestigationTaskDesiredState.model_validate(frame.task_contract.desired_state)
 
 
+def _state_progress_signature(state: InvestigationState) -> str:
+    # Reasserting the same proposition advances the append-only revision but does
+    # not answer a new question or add evidence. Ignore bookkeeping coordinates.
+    buckets = {}
+    for name in ("confirmed", "tentative", "conflicts", "unknowns", "hypotheses"):
+        buckets[name] = sorted(
+            json.dumps(
+                item.model_dump(
+                    mode="json",
+                    exclude={"writer", "reason_code", "updated_revision"},
+                ),
+                sort_keys=True,
+            )
+            for item in getattr(state, name)
+        )
+    payload = {
+        "buckets": buckets,
+        "evidence_need_ids": sorted(state.evidence_need_ids),
+        "current_decision": state.current_decision,
+    }
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def _percept_signal(percept: Percept) -> str:
     value = "|".join(
         [
             *sorted(percept.evidence_handles),
             *sorted(percept.independent_source_keys),
+            *sorted(item.candidate_id for item in percept.candidate_evidence),
             *sorted(percept.unresolved),
         ]
     )
     return sha256(value.encode()).hexdigest()
+
+
+def _no_progress_stop_reason(last_percept: Percept | None) -> str:
+    if last_percept is not None:
+        if any(item.startswith("resolution_deferred:") for item in last_percept.unresolved):
+            return "evidence_contract_unmet"
+        if any(item.startswith("state_patch_rejected:") for item in last_percept.unresolved):
+            return "state_patch_rejected"
+        if any(item.startswith("delegated_enrichment_") for item in last_percept.unresolved):
+            return "delegated_enrichment_unavailable"
+    return "no_progress"
+
+
+def _patch_rejection_percept(patch_id: str, error: StatePatchRejected) -> Percept:
+    return Percept(
+        percept_id=f"percept:state-patch-rejected:{patch_id}",
+        request_id=f"state-patch:{patch_id}",
+        unresolved=[f"state_patch_rejected:{error}"],
+    )
 
 
 def _result_ref(result: InvestigationTaskResult) -> str:

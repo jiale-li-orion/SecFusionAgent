@@ -17,6 +17,9 @@ export type ProductDocument = {
     parser_version: string
     created_at: string
   } | null
+  source_excerpt: string | null
+  excerpt_chunk_id: string | null
+  excerpt_locator: Record<string, unknown>
   chunk_count: number
   index_status_counts: Record<string, number>
   embedded_chunk_count: number
@@ -35,12 +38,12 @@ export type ProductDocument = {
 
 export async function getDocumentByObject(objectId: string): Promise<ProductDocument> {
   const response = await fetch(`/api/v1/documents/by-object/${encodeURIComponent(objectId)}`)
-  if (!response.ok) throw new Error(response.status === 404 ? 'Document not found' : `Document unavailable (${response.status})`)
+  if (!response.ok) throw new Error(response.status === 404 ? 'Document not found' : `Document read failed (${response.status})`)
   return response.json() as Promise<ProductDocument>
 }
 
 export async function getDocument(documentId: string): Promise<ProductDocument> {
   const response = await fetch(`/api/v1/documents/${encodeURIComponent(documentId)}`)
-  if (!response.ok) throw new Error(response.status === 404 ? 'Document not found' : `Document unavailable (${response.status})`)
+  if (!response.ok) throw new Error(response.status === 404 ? 'Document not found' : `Document read failed (${response.status})`)
   return response.json() as Promise<ProductDocument>
 }

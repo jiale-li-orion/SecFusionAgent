@@ -20,10 +20,16 @@ class AgentRoleRuntimeView(BaseModel):
 
 
 class AgentTaskSummaryView(BaseModel):
+    goal: str | None = None
+    target_label: str | None = None
+    target_refs: list[str] = Field(default_factory=list)
+    session_id: str | None = None
     run_id: str
+    request_id: str | None = None
     task_kind: str
     case_id: str | None = None
     parent_run_id: str | None = None
+    predecessor_run_id: str | None = None
     role_id: str
     role_version: str
     status: str
@@ -40,12 +46,15 @@ class AgentTaskSummaryView(BaseModel):
 class AgentTaskPageView(BaseModel):
     generated_at: datetime
     items: list[AgentTaskSummaryView] = Field(default_factory=list)
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 class AgentTaskEventView(BaseModel):
     event_id: str
     seq: int
     event_type: str
+    detail_code: str | None = None
     producer: str
     emitted_at: datetime
 
@@ -67,6 +76,19 @@ class AgentCapabilityActivityView(BaseModel):
     raw_artifact_ref: str | None = None
     effect_receipt_ref: str | None = None
     observation_class: str | None = None
+
+
+class AgentPerceptionActivityView(BaseModel):
+    perception_event_id: str
+    operation: str
+    target_object_id: str | None = None
+    query_text: str | None = None
+    operators: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    status: str
+    failure_class: str | None = None
+    started_at: datetime
+    finished_at: datetime
 
 
 class AgentModelRuntimeView(BaseModel):
@@ -104,7 +126,46 @@ class AgentPromptAssemblyView(BaseModel):
     materialized_capability_view_refs: list[str] = Field(default_factory=list)
     percept_refs: list[str] = Field(default_factory=list)
     materialized_ref_set_digest: str
+    fragments: list[dict[str, JsonValue]] = Field(default_factory=list)
     created_at: datetime
+
+
+class AgentModelAttemptView(BaseModel):
+    model_request_id: str
+    model_attempt_id: str
+    purpose: str
+    prompt_revision: str
+    requested_model: str
+    actual_model: str
+    status: str
+    ordinal: int
+    latency_ms: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    usage_source: str = "unavailable"
+    budget_settlement: str | None = None
+    budget_committed_model_tokens: int | None = None
+    started_at: datetime
+
+
+class AgentContextManifestView(BaseModel):
+    context_id: str
+    context_revision: int
+    parent_context_id: str | None = None
+    role_ref: str
+    case_ref: str | None = None
+    knowledge_revision: int | None = None
+    evidence_refs: list[str] = Field(default_factory=list)
+    object_refs: list[str] = Field(default_factory=list)
+    relation_refs: list[str] = Field(default_factory=list)
+    retrieval_invocation_refs: list[str] = Field(default_factory=list)
+    query_intent: dict[str, JsonValue] | None = None
+    query_intent_model_ref: str | None = None
+    policy_context_ref: str
+    capability_envelope_ref: str
+    budget_ref: str
 
 
 class AgentBudgetSnapshotView(BaseModel):
@@ -127,11 +188,15 @@ class AgentRuntimeOverviewView(BaseModel):
 class AgentTaskDetailView(BaseModel):
     task: AgentTaskSummaryView
     parent: AgentTaskSummaryView | None = None
+    predecessor: AgentTaskSummaryView | None = None
     children: list[AgentTaskSummaryView] = Field(default_factory=list)
     events: list[AgentTaskEventView] = Field(default_factory=list)
+    perceptions: list[AgentPerceptionActivityView] = Field(default_factory=list)
     capabilities: list[AgentCapabilityActivityView] = Field(default_factory=list)
     budget: AgentBudgetSnapshotView | None = None
     prompt_assemblies: list[AgentPromptAssemblyView] = Field(default_factory=list)
+    model_attempts: list[AgentModelAttemptView] = Field(default_factory=list)
+    context: AgentContextManifestView | None = None
 
 
 class ProductSkillView(BaseModel):

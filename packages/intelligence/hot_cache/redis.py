@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable
 from typing import Any, cast
 
@@ -91,10 +92,10 @@ class RedisHotBugCache:
         await pipeline.execute()
 
 
-    async def list_ranked(self, *, limit: int = 24) -> list[HotBugCacheEntry]:
-        if limit < 1:
+    async def list_ranked(self, *, limit: int = 24, offset: int = 0) -> list[HotBugCacheEntry]:
+        if limit < 1 or offset < 0:
             return []
-        candidate_limit = max(limit * 4, limit)
+        candidate_limit = (offset + limit) * 4
         updated_keys = await cast(
             Awaitable[Any],
             self._client.zrevrange(self.UPDATED_KEY, 0, candidate_limit - 1),
@@ -157,7 +158,63 @@ class RedisHotBugCache:
             ),
             reverse=True,
         )
+        return entries[offset : offset + limit]
+
+    async def find_cve(self, cve_id: str, *, limit: int = 12) -> list[HotBugCacheEntry]:
+        """Read exact CVE matches across resident payloads, beyond the ranked window."""
+        normalized = cve_id.upper()
+        if not re.fullmatch(r"CVE-\d{4}-\d{4,}", normalized) or limit < 1:
+            return []
+        cursor = 0
+        entries: list[HotBugCacheEntry] = []
+        seen: set[str] = set()
+        while True:
+            cursor, keys = await self._client.scan(cursor, match="bug:*:*", count=1000)
+            payloads = await self._client.mget(keys) if keys else []
+            for raw_key, payload in zip(keys, payloads, strict=True):
+                key = _as_text(raw_key)
+                if key in seen or payload is None:
+                    continue
+                seen.add(key)
+                record = HotBugRecord.model_validate_json(payload)
+                projected_cve = record.projection.get("cve_id")
+                if record.cache_key != key or not (
+                    record.external_object_id.upper() == normalized
+                    or (isinstance(projected_cve, str) and projected_cve.upper() == normalized)
+                ):
+                    continue
+                entry = await self.get_entry(record.source_id, record.external_object_id)
+                if entry is not None:
+                    entries.append(entry)
+            if cursor == 0:
+                break
+        entries.sort(
+            key=lambda item: (
+                item.pinned,
+                item.active,
+                item.access_count,
+                item.updated_score,
+                item.record.cache_key,
+            ),
+            reverse=True,
+        )
         return entries[:limit]
+
+    async def resident_count(self) -> int:
+        """Count resident payloads; sorted-set membership can outlive a TTL."""
+        count = 0
+        cursor = 0
+        seen: set[str] = set()
+        metadata = {self.UPDATED_KEY, self.ACCESS_KEY, self.ACTIVE_KEY,
+                    self.PINNED_KEY, self.TTL_KEY}
+        while True:
+            cursor, keys = await self._client.scan(cursor, match="bug:*", count=1000)
+            records = {_as_text(key) for key in keys} - metadata - seen
+            seen.update(records)
+            if records:
+                count += int(await self._client.exists(*records))
+            if cursor == 0:
+                return count
 
     async def evict(self, source_id: str, external_object_id: str) -> None:
         key = _bug_key(source_id, external_object_id)

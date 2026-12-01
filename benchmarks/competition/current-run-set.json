@@ -1,13 +1,13 @@
 {
   "schema_version": "competition-run-set-v1",
-  "deployment_revision_id": "deployment:0e16e1b574d5b6383434e7fc80f64cc4",
+  "deployment_revision_id": "deployment:2713f58f83915b2d0d0a9621ed4b7ac7",
   "benchmark_run_ids": [
-    "651b4167-a2a2-4af3-a74a-0630d5ac1916",
-    "ea3e6082-ef63-4836-82b3-dc6448d1a917",
-    "66a86f1e-e0aa-49bc-b931-51808f623836",
-    "dcdd9e23-3fc8-407d-af39-8b5ef93ff62d",
-    "82a5e288-6d09-40f1-bd80-d4171fc9b629",
-    "99da1f9b-441b-465c-a962-76549a7741c7"
+    "5a1f53e7-87ca-466b-bef8-3f7140f36b66",
+    "c53d68ad-00bd-4b76-a9b4-f0fa4cd13b88",
+    "ca4e9126-22fe-47bd-b272-b340ae7cc7a5",
+    "8ef12b6d-6d85-4c83-b6a9-4271f73452b6",
+    "39c86b60-779b-43e6-9162-3ccedd23d1af",
+    "f6a9641a-9c1e-4f7f-8186-746d9bda0116"
   ],
   "artifact_refs": [
     "provider-snapshot:6f23e9a0efccc6b88a9a2da60a8cfa43fa153f90da84123d5b1d1c1762cc1b1c",
@@ -15,6 +15,6 @@
     "provider-snapshot:cba7f1e65b1c5996b0137cfb9ddeb42a72876bff5a3fb38c34d9767bdaaee5bb",
     "knowledge-revision:1019",
     "knowledge-revision:596",
-    "knowledge-revision:2053"
+    "knowledge-revision:3443"
   ]
 }
