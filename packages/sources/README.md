@@ -151,3 +151,5 @@ make data-plane-status
 `make probe-live-sources` is a manual reachability snapshot. It is not a deterministic source-coverage gate.
 
 Cross-module semantics remain authoritative in [Data Sources and Processing](https://github.com/jiale-li-orion/SecFusionAgent/wiki/01-Data-Sources-and-Processing) and [Technical Design 1](https://github.com/jiale-li-orion/SecFusionAgent/wiki/Technical-Design-1).
+
+The scheduled NVD adapter processes at most one day per last-modified window. It records the actual queried end as the next cursor and marks unfinished catch-up. A failed page leaves the window eligible for replay; the collector commits the cursor only after all versions in the batch have been admitted.

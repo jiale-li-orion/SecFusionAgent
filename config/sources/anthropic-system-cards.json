@@ -13,10 +13,13 @@
   "update_semantics": "mutable_system_card_index",
   "discovery_method": {
     "index_url": "https://www.anthropic.com/system-cards",
-    "link_selector": "a[href*='system-card']",
+    "item_selector": "tr, div[class$='_row']",
+    "link_selector": "a[href*='system-card'], a[href$='.pdf']",
+    "title_selector": "td:first-child, div[class$='_cell']:first-child",
     "allowed_hosts": [
       "www.anthropic.com",
-      "anthropic.com"
+      "anthropic.com",
+      "assets.claude.com"
     ],
     "max_items": 25,
     "allowed_media_types": [

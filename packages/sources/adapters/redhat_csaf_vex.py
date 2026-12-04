@@ -73,7 +73,9 @@ class RedHatCSAFVEXAdapter:
         if response.status_code == 404:
             return []
         if response.status_code == 429:
-            raise SourceRateLimited("Red Hat CSAF VEX rate limit reached")
+            raise SourceRateLimited.from_headers(
+                "Red Hat CSAF VEX rate limit reached", response.headers
+            )
         if response.is_error:
             raise SourceFetchFailed(f"Red Hat CSAF VEX returned HTTP {response.status_code}")
         try:

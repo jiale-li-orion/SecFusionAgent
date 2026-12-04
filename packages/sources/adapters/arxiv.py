@@ -98,7 +98,7 @@ class ArxivAdapter:
         except httpx.HTTPError as exc:
             raise SourceFetchFailed(f"arXiv PDF request failed: {exc.__class__.__name__}") from exc
         if response.status_code == 429:
-            raise SourceRateLimited("arXiv rate limit reached")
+            raise SourceRateLimited.from_headers("arXiv rate limit reached", response.headers)
         if response.is_error:
             raise SourceFetchFailed(f"arXiv PDF returned HTTP {response.status_code}")
         metadata = {key: value for key, value in ref.locator.items() if key != "pdf_url"}
@@ -149,7 +149,7 @@ class ArxivAdapter:
         except httpx.HTTPError as exc:
             raise SourceFetchFailed(f"arXiv API request failed: {exc.__class__.__name__}") from exc
         if response.status_code == 429:
-            raise SourceRateLimited("arXiv rate limit reached")
+            raise SourceRateLimited.from_headers("arXiv rate limit reached", response.headers)
         if response.is_error:
             raise SourceFetchFailed(f"arXiv API returned HTTP {response.status_code}")
         return response.text

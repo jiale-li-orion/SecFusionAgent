@@ -171,7 +171,9 @@ class ScholarlySearchAdapter:
                 f"scholarly search request failed: {exc.__class__.__name__}"
             ) from exc
         if response.status_code == 429:
-            raise SourceRateLimited("scholarly search rate limit reached")
+            raise SourceRateLimited.from_headers(
+                "scholarly search rate limit reached", response.headers
+            )
         if response.is_error:
             raise SourceFetchFailed(f"scholarly search returned HTTP {response.status_code}")
         try:

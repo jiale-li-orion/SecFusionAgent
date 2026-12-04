@@ -96,7 +96,7 @@ class ShodanAdapter:
         except httpx.HTTPError as exc:
             raise SourceFetchFailed(f"Shodan request failed: {exc.__class__.__name__}") from exc
         if response.status_code == 429:
-            raise SourceRateLimited("Shodan rate limit reached")
+            raise SourceRateLimited.from_headers("Shodan rate limit reached", response.headers)
         if response.status_code in {401, 403}:
             raise SourceAuthFailed(f"Shodan authentication failed with HTTP {response.status_code}")
         if response.is_error:

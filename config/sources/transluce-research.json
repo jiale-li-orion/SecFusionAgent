@@ -12,8 +12,8 @@
   "access_mode": "html_index",
   "update_semantics": "mutable_research_article",
   "discovery_method": {
-    "index_url": "https://transluce.org/",
-    "link_selector": "a[href='/us-canada-gov'], a[href='/embedded-evaluations']",
+    "index_url": "https://transluce.org/research",
+    "link_selector": "h3 a[href], a[href]:has(h3)",
     "allowed_hosts": [
       "transluce.org"
     ],

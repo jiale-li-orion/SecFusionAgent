@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from math import ceil
+from math import ceil, isfinite
 from typing import Any
 from uuid import uuid4
 
@@ -214,8 +214,12 @@ def classify_source_failure(exc: Exception, *, consecutive_failures: int = 0) ->
     if isinstance(exc, SourceRateLimited):
         retry_after = exc.retry_after_seconds
         backoff_seconds = 15 * 60
-        if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool):
-            backoff_seconds = max(backoff_seconds, int(max(0.0, retry_after)))
+        if (
+            isinstance(retry_after, (int, float))
+            and not isinstance(retry_after, bool)
+            and isfinite(retry_after)
+        ):
+            backoff_seconds = max(backoff_seconds, ceil(retry_after))
         return AcquisitionFailure(
             status="rate_limited",
             error_code="source_rate_limited",

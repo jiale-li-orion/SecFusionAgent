@@ -154,7 +154,9 @@ class HTMLIncidentAdapter:
                 f"HTML incident request failed: {exc.__class__.__name__}"
             ) from exc
         if response.status_code == 429:
-            raise SourceRateLimited("HTML incident source rate limit reached")
+            raise SourceRateLimited.from_headers(
+                "HTML incident source rate limit reached", response.headers
+            )
         if response.status_code in {401, 403}:
             raise SourceAccessBlocked(
                 f"HTML incident source rejected access with HTTP {response.status_code}"

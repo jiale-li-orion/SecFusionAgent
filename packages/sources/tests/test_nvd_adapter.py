@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -7,6 +7,7 @@ import pytest
 
 from packages.sources.adapters.nvd import NVDAdapter
 from packages.sources.contracts import AcquisitionTrigger, SourceState
+from packages.sources.errors import SourceFetchFailed
 from packages.sources.registry.loader import load_source_definitions
 
 FIXTURE = Path("tests/fixtures/nvd_cve_page.json")
@@ -114,3 +115,63 @@ async def test_discover_reads_all_nvd_pages_before_returning_cursor() -> None:
     ]
     assert seen_start_indices == ["0", "1"]
     assert batch.next_cursor == {"last_modified": now.isoformat()}
+
+
+@pytest.mark.asyncio
+async def test_nvd_catchup_limits_window_and_restarts_failed_batch() -> None:
+    now = datetime(2026, 12, 2, 8, tzinfo=UTC)
+    start = now - timedelta(days=121)
+    end = start + timedelta(days=1)
+    requests: list[httpx.Request] = []
+    fail = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        index = int(request.url.params["startIndex"])
+        if index == 1 and fail:
+            return httpx.Response(503)
+        first_window = request.url.params["lastModStartDate"] == start.isoformat(
+            timespec="milliseconds"
+        )
+        boundary_record = not first_window or index == 1
+        page = {
+            "cve": {
+                "id": "CVE-2026-42424" if boundary_record else "CVE-2026-42425",
+                "lastModified": (
+                    end if boundary_record else start + timedelta(hours=1)
+                ).isoformat(),
+            }
+        }
+        return httpx.Response(
+            200, json={"totalResults": 2 if first_window else 1, "vulnerabilities": [page]}
+        )
+
+    source = next(
+        s for s in load_source_definitions(Path("config/sources")) if s.adapter_type == "nvd"
+    )
+    source = source.model_copy(
+        update={"discovery_method": {**source.discovery_method, "results_per_page": 1}}
+    )
+    state = SourceState(cursor={"last_modified": start.isoformat()})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = NVDAdapter(client, now=lambda: now)
+        with pytest.raises(SourceFetchFailed, match="503"):
+            await adapter.discover(source, state)
+        assert state.cursor == {"last_modified": start.isoformat()}
+        fail = False
+        first = await adapter.discover(source, state)
+        assert first.next_cursor == {"last_modified": end.isoformat(), "backfill_pending": True}
+        second = await adapter.discover(source, SourceState(cursor=first.next_cursor))
+        assert second.next_cursor == {
+            "last_modified": (end + timedelta(days=1)).isoformat(),
+            "backfill_pending": True,
+        }
+        first_ref, second_ref = first.items[-1], second.items[0]
+        assert first_ref.external_revision == second_ref.external_revision
+        assert first_ref.external_object_id == second_ref.external_object_id
+
+    assert [r.url.params["startIndex"] for r in requests] == ["0", "1", "0", "1", "0"]
+    for request in requests[:4]:
+        assert request.url.params["lastModStartDate"] == start.isoformat(timespec="milliseconds")
+        assert request.url.params["lastModEndDate"] == end.isoformat(timespec="milliseconds")
+    assert requests[-1].url.params["lastModStartDate"] == end.isoformat(timespec="milliseconds")

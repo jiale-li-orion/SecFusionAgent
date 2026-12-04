@@ -70,7 +70,7 @@ class CISAKEVAdapter:
         except httpx.HTTPError as exc:
             raise SourceFetchFailed(f"CISA KEV request failed: {exc.__class__.__name__}") from exc
         if response.status_code == 429:
-            raise SourceRateLimited("CISA KEV rate limit reached")
+            raise SourceRateLimited.from_headers("CISA KEV rate limit reached", response.headers)
         if response.is_error:
             raise SourceFetchFailed(f"CISA KEV returned HTTP {response.status_code}")
         payload = response.json()

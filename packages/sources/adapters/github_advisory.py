@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 
+from packages.sources.adapters.github_http import check_github_access
 from packages.sources.contracts import (
     AcquisitionTrigger,
     DiscoveredRef,
@@ -15,9 +16,7 @@ from packages.sources.contracts import (
     SourceState,
 )
 from packages.sources.errors import (
-    SourceAuthFailed,
     SourceFetchFailed,
-    SourceRateLimited,
     SourceSchemaChanged,
 )
 
@@ -87,10 +86,7 @@ class GitHubGlobalAdvisoryAdapter:
             raise SourceFetchFailed(
                 f"GitHub advisory request failed: {exc.__class__.__name__}"
             ) from exc
-        if response.status_code in {401, 403}:
-            raise SourceAuthFailed("GitHub advisory API rejected credentials or rate limit")
-        if response.status_code == 429:
-            raise SourceRateLimited("GitHub advisory API rate limit reached")
+        check_github_access(response, "GitHub advisory API")
         if response.is_error:
             raise SourceFetchFailed(f"GitHub advisory API returned HTTP {response.status_code}")
         payload = response.json()

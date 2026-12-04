@@ -98,7 +98,9 @@ class DirectDocumentAdapter:
                 f"direct document request failed: {exc.__class__.__name__}"
             ) from exc
         if response.status_code == 429:
-            raise SourceRateLimited("direct document source rate limit reached")
+            raise SourceRateLimited.from_headers(
+                "direct document source rate limit reached", response.headers
+            )
         if response.status_code in {401, 403}:
             raise SourceAccessBlocked(
                 f"direct document source rejected access with HTTP {response.status_code}"

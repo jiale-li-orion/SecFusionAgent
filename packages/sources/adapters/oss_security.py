@@ -201,7 +201,9 @@ class OssSecurityAdapter:
         if response is None:
             raise RuntimeError("oss-security transport retry loop produced no response")
         if response.status_code == 429:
-            raise SourceRateLimited("oss-security rate limit reached")
+            raise SourceRateLimited.from_headers(
+                "oss-security rate limit reached", response.headers
+            )
         if response.is_error:
             raise SourceFetchFailed(f"oss-security returned HTTP {response.status_code}")
         return response

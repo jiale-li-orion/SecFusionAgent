@@ -127,7 +127,9 @@ class SlowMistHackedAdapter:
                 f"SlowMist Hacked request failed: {exc.__class__.__name__}"
             ) from exc
         if response.status_code == 429:
-            raise SourceRateLimited("SlowMist Hacked rate limit reached")
+            raise SourceRateLimited.from_headers(
+                "SlowMist Hacked rate limit reached", response.headers
+            )
         if response.is_error:
             raise SourceFetchFailed(f"SlowMist Hacked returned HTTP {response.status_code}")
         return response

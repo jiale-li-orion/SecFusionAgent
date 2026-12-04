@@ -167,7 +167,7 @@ class XUserSignalAdapter:
         except httpx.HTTPError as exc:
             raise SourceFetchFailed(f"X API request failed: {exc.__class__.__name__}") from exc
         if response.status_code == 429:
-            raise SourceRateLimited("X API rate limit reached")
+            raise SourceRateLimited.from_headers("X API rate limit reached", response.headers)
         if response.status_code in {401, 403}:
             raise SourceAuthFailed(
                 f"X API authentication/access failed with HTTP {response.status_code}"

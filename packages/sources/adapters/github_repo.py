@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 from pydantic import JsonValue
 
+from packages.sources.adapters.github_http import check_github_access
 from packages.sources.contracts import (
     AcquisitionTrigger,
     DiscoveredRef,
@@ -17,9 +18,7 @@ from packages.sources.contracts import (
     SourceState,
 )
 from packages.sources.errors import (
-    SourceAuthFailed,
     SourceFetchFailed,
-    SourceRateLimited,
     SourceSchemaChanged,
 )
 
@@ -274,13 +273,7 @@ class GitHubRepoAdapter:
                 f"GitHub repository request failed: {exc.__class__.__name__}"
             ) from exc
         self._capture_rate_limit(response)
-        if response.status_code == 401:
-            raise SourceAuthFailed("GitHub repository API rejected credentials")
-        if response.status_code in {403, 429}:
-            raise SourceRateLimited(
-                "GitHub repository API rate limit reached",
-                retry_after_seconds=_rate_limit_retry_after_seconds(response),
-            )
+        check_github_access(response, "GitHub repository API")
         if response.is_error:
             raise SourceFetchFailed(f"GitHub repository API returned HTTP {response.status_code}")
         return response.json()
@@ -305,26 +298,6 @@ class GitHubRepoAdapter:
             except ValueError:
                 continue
         self._rate_limit_state = state
-
-
-def _rate_limit_retry_after_seconds(response: httpx.Response) -> float | None:
-    retry_after = response.headers.get("retry-after")
-    if retry_after is not None:
-        try:
-            value = float(retry_after)
-        except ValueError:
-            pass
-        else:
-            return max(0.0, value)
-
-    reset = response.headers.get("x-ratelimit-reset")
-    if reset is None:
-        return None
-    try:
-        reset_epoch = float(reset)
-    except ValueError:
-        return None
-    return max(0.0, reset_epoch - datetime.now(UTC).timestamp())
 
 
 def _to_repo_ref(payload: dict[str, Any]) -> DiscoveredRef:

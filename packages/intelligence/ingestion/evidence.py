@@ -7,6 +7,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.intelligence.storage.artifacts import ArtifactStore
@@ -40,79 +42,66 @@ class EvidenceIngress:
         if envelope.source_id != source.source_id:
             raise ValueError("envelope source_id does not match source definition")
 
-        existing = await session.scalar(
-            select(ObservationModel).where(
-                ObservationModel.idempotency_key == envelope.idempotency_key
-            )
-        )
-        if existing is not None:
+        observation_id = str(uuid4())
+        artifact_write = None
+        insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+        for key in (envelope.idempotency_key, _revision_collision_key(envelope)):
+            lookup = select(ObservationModel).where(ObservationModel.idempotency_key == key)
+            existing = await session.scalar(lookup)
+            if existing is None:
+                if artifact_write is None:
+                    artifact_write = await self._artifact_store.put(
+                        content_hash=envelope.content_hash,
+                        body=envelope.content_bytes(),
+                        media_type=envelope.media_type,
+                    )
+                accepted_at = self._now()
+                statement = (
+                    insert(ObservationModel)
+                    .values(
+                        observation_id=observation_id,
+                        source_id=source.source_id,
+                        acquisition_run_id=envelope.acquisition_run_id,
+                        acquisition_trigger=envelope.trigger.value,
+                        external_object_id=envelope.external_object_id,
+                        external_revision=envelope.external_revision,
+                        canonical_url=envelope.canonical_url,
+                        published_at=envelope.published_at,
+                        updated_at=envelope.updated_at,
+                        observed_at=envelope.observed_at,
+                        content_hash=envelope.content_hash,
+                        request_metadata=dict(envelope.request_metadata),
+                        request_metadata_captured=True,
+                        idempotency_key=key,
+                        created_at=accepted_at,
+                    )
+                    .on_conflict_do_nothing(index_elements=[ObservationModel.idempotency_key])
+                    .returning(ObservationModel.observation_id)
+                )
+                if await session.scalar(statement) is not None:
+                    artifact = EvidenceArtifactModel(
+                        artifact_id=str(uuid4()),
+                        observation_id=observation_id,
+                        media_type=envelope.media_type,
+                        storage_uri=artifact_write.storage_uri,
+                        content_hash=envelope.content_hash,
+                        access_rights=source.access_rights,
+                        trust_class="external_untrusted",
+                        created_at=accepted_at,
+                    )
+                    session.add(artifact)
+                    await session.flush()
+                    return ObservationAck(
+                        observation_id=observation_id,
+                        artifact_id=artifact.artifact_id,
+                        accepted_at=accepted_at,
+                        replay=False,
+                    )
+                # Another transaction committed the parent and artifact together.
+                existing = (await session.scalars(lookup)).one()
             if existing.content_hash == envelope.content_hash:
                 return await self._replay_ack(session, existing, envelope)
-            effective_idempotency_key = _revision_collision_key(envelope)
-            collision = await session.scalar(
-                select(ObservationModel).where(
-                    ObservationModel.idempotency_key == effective_idempotency_key
-                )
-            )
-            if collision is not None:
-                if collision.content_hash != envelope.content_hash:
-                    raise RuntimeError("revision collision key resolved to unexpected content hash")
-                return await self._replay_ack(session, collision, envelope)
-        else:
-            effective_idempotency_key = envelope.idempotency_key
-
-        body = envelope.content_bytes()
-        artifact_write = await self._artifact_store.put(
-            content_hash=envelope.content_hash,
-            body=body,
-            media_type=envelope.media_type,
-        )
-        accepted_at = self._now()
-        observation_id = str(uuid4())
-        artifact_id = str(uuid4())
-        session.add(
-            ObservationModel(
-                observation_id=observation_id,
-                source_id=source.source_id,
-                acquisition_run_id=envelope.acquisition_run_id,
-                acquisition_trigger=envelope.trigger.value,
-                external_object_id=envelope.external_object_id,
-                external_revision=envelope.external_revision,
-                canonical_url=envelope.canonical_url,
-                published_at=envelope.published_at,
-                updated_at=envelope.updated_at,
-                observed_at=envelope.observed_at,
-                content_hash=envelope.content_hash,
-                request_metadata=dict(envelope.request_metadata),
-                request_metadata_captured=True,
-                idempotency_key=effective_idempotency_key,
-                created_at=accepted_at,
-            )
-        )
-        # No ORM relationship connects Observation and EvidenceArtifact, so the
-        # unit-of-work cannot infer the FK insert order on every dialect. Flush
-        # the parent explicitly before adding the child; PostgreSQL enforces
-        # this boundary even when SQLite fast tests do not.
-        await session.flush()
-        session.add(
-            EvidenceArtifactModel(
-                artifact_id=artifact_id,
-                observation_id=observation_id,
-                media_type=envelope.media_type,
-                storage_uri=artifact_write.storage_uri,
-                content_hash=envelope.content_hash,
-                access_rights=source.access_rights,
-                trust_class="external_untrusted",
-                created_at=accepted_at,
-            )
-        )
-        await session.flush()
-        return ObservationAck(
-            observation_id=observation_id,
-            artifact_id=artifact_id,
-            accepted_at=accepted_at,
-            replay=False,
-        )
+        raise RuntimeError("revision collision key resolved to unexpected content hash")
 
     async def _replay_ack(
         self,

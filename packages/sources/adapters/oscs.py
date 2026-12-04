@@ -106,7 +106,7 @@ class OSCSAdapter:
         except httpx.HTTPError as exc:
             raise SourceFetchFailed(f"OSCS request failed: {exc.__class__.__name__}") from exc
         if response.status_code == 429:
-            raise SourceRateLimited("OSCS rate limit reached")
+            raise SourceRateLimited.from_headers("OSCS rate limit reached", response.headers)
         if response.is_error:
             raise SourceFetchFailed(f"OSCS returned HTTP {response.status_code}")
         try:

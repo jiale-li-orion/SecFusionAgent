@@ -79,7 +79,9 @@ class ShodanInternetDBAdapter:
         if response.status_code == 404:
             return []
         if response.status_code == 429:
-            raise SourceRateLimited("Shodan InternetDB rate limit reached")
+            raise SourceRateLimited.from_headers(
+                "Shodan InternetDB rate limit reached", response.headers
+            )
         if response.is_error:
             raise SourceFetchFailed(f"Shodan InternetDB returned HTTP {response.status_code}")
         try:

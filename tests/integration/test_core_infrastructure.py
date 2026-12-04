@@ -273,7 +273,7 @@ async def test_postgres_fts_pgvector_and_managed_document_roundtrip() -> None:
                 assert merged.source_id == source.source_id
 
                 class RevisedParser(PlainTextDocumentParser):
-                    VERSION = "2"
+                    VERSION = f"{PlainTextDocumentParser.VERSION}-revised"
 
                     def parse(self, body: bytes) -> list[ParsedSection]:
                         del body

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+from pydantic import JsonValue
 
 from packages.sources.contracts import (
     AcquisitionTrigger,
@@ -32,6 +33,7 @@ class NVDAdapter:
     """
 
     DEFAULT_BASE_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+    MAX_DISCOVERY_WINDOW = timedelta(days=1)
 
     def __init__(
         self,
@@ -51,7 +53,7 @@ class NVDAdapter:
         source: SourceDefinition,
         state: SourceState,
     ) -> DiscoveryBatch:
-        end = self._now()
+        now = self._now()
         cursor_value = state.cursor.get("last_modified")
         if isinstance(cursor_value, str):
             start = _parse_datetime(cursor_value)
@@ -59,7 +61,14 @@ class NVDAdapter:
             lookback = _int_setting(
                 source.discovery_method.get("initial_lookback_seconds"), default=3600
             )
-            start = end - timedelta(seconds=lookback)
+            start = now - timedelta(seconds=lookback)
+
+        # Advance only through the window this run has actually queried. A
+        # long outage must not turn into an unbounded (or rejected) API request.
+        end = min(now, start + self.MAX_DISCOVERY_WINDOW)
+        next_cursor: dict[str, JsonValue] = {"last_modified": end.isoformat()}
+        if end < now:
+            next_cursor["backfill_pending"] = True
 
         page_size = _int_setting(source.discovery_method.get("results_per_page"), default=2000)
         params: dict[str, str | int] = {
@@ -82,7 +91,7 @@ class NVDAdapter:
         items = [_to_discovered_ref(source, item) for item in vulnerabilities]
         return DiscoveryBatch(
             items=items,
-            next_cursor={"last_modified": end.isoformat()},
+            next_cursor=next_cursor,
         )
 
     async def fetch(
@@ -156,7 +165,7 @@ class NVDAdapter:
         if response.status_code in {401, 403}:
             raise SourceAuthFailed("NVD rejected credentials")
         if response.status_code == 429:
-            raise SourceRateLimited("NVD rate limit reached")
+            raise SourceRateLimited.from_headers("NVD rate limit reached", response.headers)
         if response.is_error:
             raise SourceFetchFailed(f"NVD returned HTTP {response.status_code}")
         try:

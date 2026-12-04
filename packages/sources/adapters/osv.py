@@ -104,7 +104,7 @@ class OSVAdapter:
         except httpx.HTTPError as exc:
             raise SourceFetchFailed(f"OSV request failed: {exc.__class__.__name__}") from exc
         if response.status_code == 429:
-            raise SourceRateLimited("OSV rate limit reached")
+            raise SourceRateLimited.from_headers("OSV rate limit reached", response.headers)
         if response.is_error:
             raise SourceFetchFailed(f"OSV returned HTTP {response.status_code}")
         payload = response.json()

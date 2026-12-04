@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import Text, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.intelligence.storage.evidence_models import ObservationModel
@@ -11,6 +12,7 @@ from packages.intelligence.storage.incident_models import SecurityIncidentModel
 from packages.intelligence.storage.knowledge_models import (
     ClaimModel,
     EvidenceLinkModel,
+    KnowledgeChangeModel,
     KnowledgeRevisionModel,
     ObjectModel,
     RelationModel,
@@ -33,6 +35,38 @@ class EvidenceDependency(BaseModel):
 
 async def current_knowledge_revision(session: AsyncSession) -> int:
     return int(await session.scalar(select(func.max(KnowledgeRevisionModel.revision))) or 0)
+
+
+async def touches_knowledge_changes(
+    session: AsyncSession,
+    dependencies: dict[str, set[str]],
+    *,
+    since: int,
+    through: int,
+) -> bool:
+    """Check the changed coordinates in the caller's captured revision interval."""
+    expected = {kind: ids for kind, ids in dependencies.items() if ids}
+    if not expected or since >= through:
+        return False
+    query = select(KnowledgeChangeModel.changed_ids).where(
+        KnowledgeChangeModel.revision > since,
+        KnowledgeChangeModel.revision <= through,
+    )
+    if session.get_bind().dialect.name == "postgresql":
+        ids_json = cast(KnowledgeChangeModel.changed_ids, JSONB)
+        match = or_(*(
+            ids_json[kind].has_any(array(sorted(ids), type_=Text))
+            for kind, ids in expected.items()
+        ))
+        return bool(await session.scalar(select(query.where(match).exists())))
+    changes = await session.stream_scalars(query.execution_options(yield_per=128))
+    try:
+        async for changed in changes:
+            if any(ids.intersection(changed.get(kind, ())) for kind, ids in expected.items()):
+                return True
+        return False
+    finally:
+        await changes.close()
 
 
 async def knowledge_revision_at(session: AsyncSession, instant: datetime) -> int:

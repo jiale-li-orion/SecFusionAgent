@@ -232,3 +232,59 @@ async def test_html_fetch_replaces_discovery_title_with_article_metadata() -> No
     assert result.request_metadata["discovery_title"] == "Read more Marketing category"
     assert result.request_metadata["title_origin"] == "html:h1"
     assert result.published_at == datetime(2025, 5, 14, 9, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_registered_research_index_tracks_new_headlines_through_site_redesigns():
+    from pathlib import Path
+
+    from packages.sources.registry.loader import load_source_definitions
+
+    source = next(
+        item
+        for item in load_source_definitions(Path("config/sources"))
+        if item.source_id == "transluce-research"
+    )
+    index = (
+        '<main><a href="/about">About</a><h3><a href="/another-paper">Paper A</a></h3>'
+        '<a href="/later-paper"><h3>Paper B</h3></a>'
+        '<h3><a href="https://unregistered.invalid/report">Other site</a></h3></main>'
+    )
+
+    def respond(request):
+        assert str(request.url) == "https://transluce.org/research"
+        return httpx.Response(200, text=index)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        result = await HTMLIndexAdapter(client).discover(source, SourceState())
+    assert [item.canonical_url for item in result.items] == [
+        "https://transluce.org/another-paper",
+        "https://transluce.org/later-paper",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_system_card_index_uses_the_official_model_column_instead_of_the_link_label():
+    from pathlib import Path
+
+    from packages.sources.registry.loader import load_source_definitions
+
+    source = next(
+        item
+        for item in load_source_definitions(Path("config/sources"))
+        if item.source_id == "anthropic-system-cards"
+    )
+    html = (
+        '<div class="build_row"><div class="font build_cell">Example Model 4.6</div>'
+        '<div class="font build_cell">February 2026</div><div class="font build_cell">'
+        '<a href="https://assets.claude.com/example.pdf">Read system card</a></div></div>'
+    )
+
+    def serve(request):
+        return httpx.Response(200, text=html)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        result = await HTMLIndexAdapter(client).discover(source, SourceState())
+    assert [(item.locator["title"], item.canonical_url) for item in result.items] == [
+        ("Example Model 4.6", "https://assets.claude.com/example.pdf")
+    ]

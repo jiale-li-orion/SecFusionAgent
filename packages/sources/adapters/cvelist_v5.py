@@ -190,7 +190,7 @@ class CVEListV5Adapter:
         if response is None:
             raise RuntimeError("cvelistV5 transport retry loop produced no response")
         if response.status_code == 429:
-            raise SourceRateLimited("cvelistV5 rate limit reached")
+            raise SourceRateLimited.from_headers("cvelistV5 rate limit reached", response.headers)
         if response.is_error:
             raise SourceFetchFailed(f"cvelistV5 returned HTTP {response.status_code}")
         try:

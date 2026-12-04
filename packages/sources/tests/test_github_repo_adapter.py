@@ -96,7 +96,7 @@ async def test_github_repo_rate_limit_exposes_provider_reset(monkeypatch) -> Non
 
             return datetime.fromtimestamp(1790874000, tz=tz)
 
-    monkeypatch.setattr("packages.sources.adapters.github_repo.datetime", _FixedDateTime)
+    monkeypatch.setattr("packages.sources.errors.datetime", _FixedDateTime)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         adapter = GitHubRepoAdapter(client)
         with pytest.raises(SourceRateLimited) as captured:
