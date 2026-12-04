@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from apps.enrichment_runtime import create_configured_enrichment_runtime
 from apps.runtime_models import register_runtime_models
 from packages.enrichment.runtime.executor import EnrichmentOperatorExecution
 from packages.enrichment.runtime.role import EnrichmentRoleRuntime
@@ -18,6 +22,7 @@ from packages.enrichment.runtime.state import (
 from packages.enrichment.runtime.state_models import EnrichmentAttemptModel
 from packages.enrichment.runtime.tasks import build_vulnerability_enrichment_contract
 from packages.intelligence.knowledge.vocabulary import VOCABULARY_REVISION, EnrichmentDimension
+from packages.intelligence.storage.artifacts import MemoryArtifactStore
 from packages.intelligence.storage.knowledge_models import (
     ClaimModel,
     ExternalIdentifierModel,
@@ -25,7 +30,10 @@ from packages.intelligence.storage.knowledge_models import (
     ObjectModel,
     RelationModel,
 )
+from packages.shared.config import Settings
 from packages.shared.db import Base
+from packages.sources.registry.loader import load_source_definitions
+from packages.sources.registry.service import sync_source_definitions
 from packages.task_runtime.contracts.models import (
     ContextManifest,
     DelegationCeiling,
@@ -93,6 +101,7 @@ async def _create_enrichment_run(
     parent_run_id: str | None = None,
     run_id: str | None = None,
     required_dimensions: list[EnrichmentDimension] | None = None,
+    refresh_dimensions: tuple[EnrichmentDimension, ...] = (),
 ) -> str:
     resolved_run_id = run_id or str(uuid4())
     contract = build_vulnerability_enrichment_contract(
@@ -101,6 +110,7 @@ async def _create_enrichment_run(
         target_object_id=object_id,
         cve_id=cve_id,
         required_dimensions=required_dimensions or [EnrichmentDimension.EXPLOIT_STATE],
+        refresh_dimensions=refresh_dimensions,
         policy_revision="policy-v1",
     )
     manifest = ContextManifest(
@@ -165,7 +175,7 @@ class _ResolvingExecutor:
             semantic_outcomes={
                 EnrichmentDimension.EXPLOIT_STATE: EnrichmentSemanticOutcome.RESOLVED
             },
-            output_refs=["claim:known_exploited"],
+            output_refs=[f"claim:{claim_id}"],
         )
 
 
@@ -263,7 +273,9 @@ async def test_background_enrichment_task_reaches_fixed_point_through_canonical_
             run_id = await _create_enrichment_run(session, object_id=object_id)
 
         executor = _ResolvingExecutor(factory, object_id)
-        runtime = EnrichmentRoleRuntime(factory, executor, stream_name=STREAM, now=lambda: NOW)
+        runtime = EnrichmentRoleRuntime(
+            factory, executor, stream_name=STREAM, max_rounds=1, now=lambda: NOW
+        )
         outcome = await runtime.run(run_id)
 
         assert outcome.run_status is TaskRunStatus.COMPLETED
@@ -285,6 +297,7 @@ async def test_background_enrichment_task_reaches_fixed_point_through_canonical_
             )
             assert len(attempts) == 1
             assert attempts[0].world_revision_after is not None
+            assert attempts[0].semantic_outcome == EnrichmentSemanticOutcome.RESOLVED
             events = await list_task_events(session, run_id)
         assert [event.event_type for event in events] == [
             TaskEventType.TASK_CREATED,
@@ -294,6 +307,92 @@ async def test_background_enrichment_task_reaches_fixed_point_through_canonical_
             TaskEventType.ENRICHMENT_STATE_CHANGED,
             TaskEventType.TASK_COMPLETED,
         ]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("osv_has_package", [False, True])
+async def test_receipts_are_scoped_to_each_provider_and_canonical_dimension(
+    osv_has_package: bool,
+) -> None:
+    engine, factory = await _database()
+    fixtures = Path("tests/fixtures")
+    github = json.loads((fixtures / "github_advisory.json").read_text())
+    # A valid GHSA binds an advisory, yet contains no affected package.
+    github[0]["vulnerabilities"] = []
+    osv = json.loads((fixtures / "osv_cve.json").read_text())
+    sample_cve = github[0]["cve_id"]
+    assert osv["id"] == sample_cve
+    package = EnrichmentDimension.PRODUCT_PACKAGE
+    advisory = EnrichmentDimension.ADVISORY_REFERENCE
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com":
+            return httpx.Response(200, json=github, request=request)
+        assert request.url.host == "api.osv.dev"
+        return httpx.Response(200 if osv_has_package else 404, json=osv, request=request)
+
+    try:
+        async with factory() as session, session.begin():
+            await sync_source_definitions(session, load_source_definitions(Path("config/sources")))
+            object_id, _ = await _seed_vulnerability(session, cve_id=sample_cve)
+            run_id = await _create_enrichment_run(
+                session,
+                object_id=object_id,
+                cve_id=sample_cve,
+                required_dimensions=[package, advisory],
+            )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            runtime = create_configured_enrichment_runtime(
+                Settings(), factory, client, MemoryArtifactStore()
+            )
+            outcome = await runtime.run(run_id)
+            assert outcome.result.dimension_status[advisory] is EnrichmentStatus.RESOLVED
+            assert outcome.result.dimension_status[package] is (
+                EnrichmentStatus.RESOLVED if osv_has_package else EnrichmentStatus.MISSING
+            )
+            async with factory() as session:
+                attempt_rows = await session.scalars(
+                    select(EnrichmentAttemptModel).where(
+                        EnrichmentAttemptModel.task_run_id == run_id
+                    )
+                )
+                attempts = {(a.operator_id, a.dimension): a for a in attempt_rows}
+            gh_package = attempts[("provider.github_advisory", package)]
+            assert gh_package.execution_status == EnrichmentAttemptStatus.SUCCEEDED
+            assert gh_package.evidence_refs
+            assert gh_package.semantic_outcome == EnrichmentSemanticOutcome.NO_CHANGE
+            assert all(not ref.startswith("relation:") for ref in gh_package.output_refs)
+            gh_advisory = attempts[("provider.github_advisory", advisory)]
+            assert gh_advisory.semantic_outcome == EnrichmentSemanticOutcome.RESOLVED
+            assert any(ref.startswith("relation:") for ref in gh_advisory.output_refs)
+            assert attempts[("provider.osv", package)].semantic_outcome == (
+                EnrichmentSemanticOutcome.RESOLVED
+                if osv_has_package
+                else EnrichmentSemanticOutcome.NO_CHANGE
+            )
+            if osv_has_package:
+                async with factory() as session, session.begin():
+                    refresh_id = await _create_enrichment_run(
+                        session,
+                        object_id=object_id,
+                        cve_id=sample_cve,
+                        required_dimensions=[package],
+                        refresh_dimensions=(package,),
+                    )
+                refreshed = await runtime.run(refresh_id)
+                assert refreshed.run_status is TaskRunStatus.COMPLETED
+                async with factory() as session:
+                    replay_outcomes = list(
+                        await session.scalars(
+                            select(EnrichmentAttemptModel.semantic_outcome).where(
+                                EnrichmentAttemptModel.task_run_id == refresh_id
+                            )
+                        )
+                    )
+                assert replay_outcomes
+                assert set(replay_outcomes) == {EnrichmentSemanticOutcome.NO_CHANGE}
     finally:
         await engine.dispose()
 

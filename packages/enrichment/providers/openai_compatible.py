@@ -165,6 +165,12 @@ class OpenAICompatibleProvider:
             "model": self._chat_model,
             "messages": [
                 {"role": "system", "content": request.system_instruction},
+                *(
+                    message for turn in request.conversation for message in (
+                        {"role": "user", "content": turn.user_text},
+                        {"role": "assistant", "content": turn.assistant_text},
+                    )
+                ),
                 {
                     "role": "user",
                     "content": json.dumps(

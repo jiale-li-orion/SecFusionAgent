@@ -87,15 +87,16 @@ class DefaultEnrichmentOperatorExecutor:
                 blocked_reason=f"{type(exc).__name__}:{str(exc)[:512]}",
             )
 
-        semantic: dict[EnrichmentDimension, EnrichmentSemanticOutcome] = {}
-        for dimension in plan.directly_produces:
-            if results:
-                semantic[dimension] = EnrichmentSemanticOutcome.RESOLVED
-            elif plan.operator_id == "provider.cisa_kev":
-                # Absence from KEV is not proof that exploitation cannot exist.
-                semantic[dimension] = EnrichmentSemanticOutcome.UNKNOWN
-            else:
-                semantic[dimension] = EnrichmentSemanticOutcome.NO_CHANGE
+        # Transport can establish an explicit authority miss. Positive outcomes are
+        # assigned by the Role after inspecting the canonical writes for each operator.
+        semantic = {
+            dimension: (
+                EnrichmentSemanticOutcome.UNKNOWN
+                if not results and plan.operator_id == "provider.cisa_kev"
+                else EnrichmentSemanticOutcome.NO_CHANGE
+            )
+            for dimension in plan.directly_produces
+        }
         return EnrichmentOperatorExecution(
             operator_id=plan.operator_id,
             status=EnrichmentAttemptStatus.SUCCEEDED,

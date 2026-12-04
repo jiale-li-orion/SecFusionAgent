@@ -17,6 +17,9 @@ from packages.enrichment.runtime.executor import (
 from packages.enrichment.runtime.operators import EnrichmentOperatorPlan, EnrichmentStatePlanner
 from packages.enrichment.runtime.state import (
     EnrichmentAttempt,
+    EnrichmentAttemptStatus,
+    EnrichmentDimensionState,
+    EnrichmentSemanticOutcome,
     EnrichmentStateBuilder,
     EnrichmentStateSnapshot,
     EnrichmentStatus,
@@ -25,6 +28,7 @@ from packages.enrichment.runtime.state import (
 from packages.enrichment.runtime.state_models import EnrichmentAttemptModel
 from packages.intelligence.knowledge.read import get_object_by_id
 from packages.intelligence.knowledge.vocabulary import EnrichmentDimension
+from packages.intelligence.storage.knowledge_models import KnowledgeChangeModel
 from packages.task_runtime.contracts.models import (
     TaskContract,
     TaskEventType,
@@ -129,7 +133,8 @@ class EnrichmentRoleRuntime:
     async def run(self, run_id: str) -> EnrichmentRoleOutcome:
         await self._ensure_running(run_id)
 
-        for round_index in range(1, self._max_rounds + 1):
+        round_index = 0
+        while True:
             frame = await self._plan_frame(run_id)
             completion = self._completion_status(frame)
             if completion is not None and not frame.plans:
@@ -147,6 +152,14 @@ class EnrichmentRoleRuntime:
                     stop_reason="no_eligible_enrichment_operator",
                 )
 
+            if round_index == self._max_rounds:
+                return await self._finish(
+                    run_id,
+                    frame,
+                    target_status=TaskRunStatus.BLOCKED,
+                    stop_reason="enrichment_round_budget_exhausted",
+                )
+            round_index += 1
             executions: list[_ExecutionFrame] = []
             for plan in frame.plans:
                 started_at = self._now()
@@ -168,24 +181,7 @@ class EnrichmentRoleRuntime:
                     )
                 )
 
-            changed = await self._commit_round(
-                run_id,
-                frame,
-                executions,
-                round_index=round_index,
-            )
-            if not changed:
-                # The next planning frame excludes operators already attempted by this TaskRun.
-                # It may reveal a newly-enabled deterministic operator; let the next round decide.
-                continue
-
-        frame = await self._plan_frame(run_id)
-        return await self._finish(
-            run_id,
-            frame,
-            target_status=TaskRunStatus.BLOCKED,
-            stop_reason="enrichment_round_budget_exhausted",
-        )
+            await self._commit_round(run_id, frame, executions, round_index=round_index)
 
     async def _ensure_running(self, run_id: str) -> None:
         async with self._session_factory() as session, session.begin():
@@ -272,7 +268,7 @@ class EnrichmentRoleRuntime:
         executions: list[_ExecutionFrame],
         *,
         round_index: int,
-    ) -> bool:
+    ) -> None:
         now = self._now()
         async with self._session_factory() as session, session.begin():
             attempt_ids: list[str] = []
@@ -333,8 +329,19 @@ class EnrichmentRoleRuntime:
                         )
                     )
                 )
+                before_states = frame.snapshot.by_dimension()
+                after_states = updated.by_dimension()
+                output_facts = await _operator_fact_refs(session, executions)
                 for attempt in attempts:
                     attempt.world_revision_after = updated.world_revision
+                    if attempt.execution_status == EnrichmentAttemptStatus.SUCCEEDED:
+                        dimension = EnrichmentDimension(attempt.dimension)
+                        _settle_attempt(
+                            attempt,
+                            before_states[dimension],
+                            after_states[dimension],
+                            output_facts[attempt.operator_id],
+                        )
             before = _snapshot_signature(frame.snapshot, frame.desired.required_dimensions)
             after = _snapshot_signature(updated, frame.desired.required_dimensions)
             if after != before:
@@ -354,7 +361,6 @@ class EnrichmentRoleRuntime:
                     stream_name=self._stream_name,
                     now=now,
                 )
-            return after != before
 
     def _completion_status(self, frame: _PlanningFrame) -> EnrichmentStatus | None:
         states = frame.snapshot.by_dimension()
@@ -459,6 +465,71 @@ def _attempt_id(run_id: str, operator_id: str, dimension: EnrichmentDimension) -
             f"secfusion:enrichment-attempt:{run_id}:{operator_id}:{dimension.value}",
         )
     )
+
+
+async def _operator_fact_refs(
+    session: AsyncSession, executions: list[_ExecutionFrame]
+) -> dict[str, set[str]]:
+    # The existing executor contract returns processing revisions or individual
+    # output references. A round may contain several operators for the same field.
+    outputs = {item.plan.operator_id: set(item.execution.output_refs) for item in executions}
+    revisions = {
+        int(ref.split(":", 1)[1])
+        for refs in outputs.values()
+        for ref in refs
+        if ref.startswith("knowledge-revision:") and ref.split(":", 1)[1].isdecimal()
+    }
+    if not revisions:
+        return outputs
+    changes = await session.execute(
+        select(KnowledgeChangeModel.revision, KnowledgeChangeModel.changed_ids).where(
+            KnowledgeChangeModel.revision.in_(revisions)
+        )
+    )
+    for revision, changed in changes:
+        revision_ref = f"knowledge-revision:{revision}"
+        for refs in outputs.values():
+            if revision_ref in refs:
+                refs.update(f"claim:{key}" for key in changed.get("claims", []))
+                refs.update(f"relation:{key}" for key in changed.get("relations", []))
+    return outputs
+
+
+def _settle_attempt(
+    attempt: EnrichmentAttemptModel,
+    before: EnrichmentDimensionState,
+    after: EnrichmentDimensionState,
+    output_facts: set[str],
+) -> None:
+    supported = output_facts.intersection(after.accepted_fact_refs)
+    if supported:
+        attempt.output_refs = sorted(set(attempt.output_refs) | supported)
+    conflicting = supported.intersection(after.conflict_refs)
+    if (
+        after.status is EnrichmentStatus.CONFLICT
+        and conflicting
+        and (
+            before.status is not EnrichmentStatus.CONFLICT
+            or conflicting.difference(before.conflict_refs)
+        )
+    ):
+        attempt.semantic_outcome = EnrichmentSemanticOutcome.CONFLICT.value
+    elif (
+        after.status is EnrichmentStatus.RESOLVED
+        and supported
+        and (
+            before.status is not EnrichmentStatus.RESOLVED
+            or supported.difference(before.accepted_fact_refs)
+        )
+    ):
+        attempt.semantic_outcome = EnrichmentSemanticOutcome.RESOLVED.value
+    elif attempt.semantic_outcome in {
+        EnrichmentSemanticOutcome.RESOLVED,
+        EnrichmentSemanticOutcome.CONFLICT,
+    }:
+        # Older executors may supply a positive hint. Only the accepted target
+        # facts attributable to this operation can substantiate that receipt.
+        attempt.semantic_outcome = EnrichmentSemanticOutcome.NO_CHANGE.value
 
 
 def _snapshot_signature(

@@ -13,6 +13,7 @@ from packages.enrichment.providers.openai_compatible import (
     select_discovered_chat_model,
 )
 from packages.shared.model_provider import (
+    ModelConversationTurn,
     ModelProviderMalformedOutputError,
     ModelProviderRateLimited,
     ModelProviderResponseError,
@@ -120,6 +121,13 @@ async def test_structured_generation_uses_schema_and_validates_response() -> Non
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         requests.append(payload)
+        assert [message["role"] for message in payload["messages"]] == [
+            "system",
+            "user",
+            "assistant",
+            "user",
+        ]
+        assert payload["messages"][2] == {"role": "assistant", "content": "The visible answer."}
         assert request.headers["authorization"] == "Bearer secret"
         assert payload["response_format"]["type"] == "json_schema"
         assert payload["temperature"] == 0.0
@@ -137,7 +145,15 @@ async def test_structured_generation_uses_schema_and_validates_response() -> Non
             api_key="secret",
         )
         result = await provider.generate_structured(
-            StructuredModelRequest(system_instruction="extract", data={"text": "hello"}),
+            StructuredModelRequest(
+                system_instruction="extract",
+                data={"text": "hello"},
+                conversation=[
+                    ModelConversationTurn(
+                        user_text="First question?", assistant_text="The visible answer."
+                    )
+                ],
+            ),
             Result,
         )
     assert result.value == "ok"
@@ -151,6 +167,13 @@ async def test_structured_generation_streams_provider_deltas_and_validates_final
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         assert payload["stream"] is True
+        assert [message["role"] for message in payload["messages"]] == [
+            "system",
+            "user",
+            "assistant",
+            "user",
+        ]
+        assert payload["messages"][2] == {"role": "assistant", "content": "The visible answer."}
         assert payload["stream_options"] == {"include_usage": True}
         chunks = [
             {
@@ -173,7 +196,16 @@ async def test_structured_generation_streams_provider_deltas_and_validates_final
             client, base_url="https://provider.example/v1", chat_model="model-a", on_delta=on_delta
         )
         result = await provider.generate_structured_result(
-            StructuredModelRequest(system_instruction="extract", data={"text": "hello"}), Result
+            StructuredModelRequest(
+                system_instruction="extract",
+                data={"text": "hello"},
+                conversation=[
+                    ModelConversationTurn(
+                        user_text="First question?", assistant_text="The visible answer."
+                    )
+                ],
+            ),
+            Result,
         )
     assert result.output.value == "ok"
     assert result.provider_request_id == "stream-1"

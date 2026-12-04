@@ -44,6 +44,7 @@ class EnrichmentAttemptStatus(StrEnum):
 
 class EnrichmentSemanticOutcome(StrEnum):
     RESOLVED = "resolved"
+    CONFLICT = "conflict"
     UNKNOWN = "unknown"
     NO_CHANGE = "no_change"
 
@@ -397,9 +398,7 @@ def _relation_conflicts(relations: list[RelationModel]) -> list[str]:
         scope_key = _applicability_scope_key(relation.qualifier)
         applicability.setdefault((relation.target_object_id, scope_key), {}).setdefault(
             state, []
-        ).append(
-            relation.relation_id
-        )
+        ).append(relation.relation_id)
     conflicts: list[str] = []
     for states in applicability.values():
         if len(states) > 1:
