@@ -100,7 +100,7 @@ mkdir -p .local/product-release-backups
 
 Accept the release only after both health reads and a real account sign-in, one Evidence read, one streamed answer, and a worker/collection observation succeed through the HTTPS browser origin. Keep the previous immutable images and backup until this check is complete. A successful `/health/ready` alone does not prove workers or model delivery.
 
-If the new revision has not changed the database schema, set `SECFUSION_APP_IMAGE` and `SECFUSION_WEB_IMAGE` back to the previous tags and recreate only long-running services with `up -d --no-build --no-deps api scheduler task-event-dispatcher task-event-scheduler worker-collection worker product-web`; verify the same reads. If the schema changed or compatibility is uncertain, stop application writers, restore the matching PostgreSQL dump and artifact archive first, then start the previous image pair. Do not run the old `migrate` job against a newer schema or treat an image-only rollback as safe. Record old/new image tags, Alembic revisions, backup paths, health results and incident reason in a private operator release log. Keep backups and logs outside Git.
+If the new revision has not changed the database schema, set `SECFUSION_APP_IMAGE` and `SECFUSION_WEB_IMAGE` back to the previous tags and recreate only long-running services with `up -d --no-build --no-deps api scheduler task-event-dispatcher task-event-scheduler worker-collection worker worker-investigation product-web`; verify the same reads. If the schema changed or compatibility is uncertain, stop application writers, restore the matching PostgreSQL dump and artifact archive first, then start the previous image pair. Do not run the old `migrate` job against a newer schema or treat an image-only rollback as safe. Record old/new image tags, Alembic revisions, backup paths, health results and incident reason in a private operator release log. Keep backups and logs outside Git.
 
 The product web image builds Vite with `/` as its base path. Nginx disables buffering for `/api/*`, so question-token and Investigation SSE remain streaming through the reverse proxy.
 
@@ -179,3 +179,9 @@ For an isolated rehearsal with images already built on training machine 2, pass
 and Web images and records their IDs and `build_mode=prepared`. Record their
 build inputs separately. This rehearsal can validate release and restore even
 when the standard image build is being investigated.
+
+### Production worker capacity
+
+The production stack uses separate Celery consumers for collection, interactive investigation and enrichment, and background indexing. The respective maximum and minimum process counts default to `4,1`, `4,1` and `8,2`. Set `SECFUSION_COLLECTION_WORKER_RANGE`, `SECFUSION_INVESTIGATION_WORKER_RANGE`, or `SECFUSION_INDEX_WORKER_RANGE` in the instance environment to change a pool. Celery grows each pool with queued work and shrinks it after the queue clears. Check host available memory, CPU load, data-disk free space, broker queue depth, provider rate limits and recent model attempt counts when adjusting capacity.
+
+After schema migration the production Compose job `skill-registry-init` idempotently publishes the five investigation procedures as candidates. The role selects validated or active versions under a matching evidence requirement and allowed capability view. The rest of the product can serve existing evidence while candidates await M7 evaluation. Inspect the init job's exit status with `docker compose ps -a skill-registry-init`.

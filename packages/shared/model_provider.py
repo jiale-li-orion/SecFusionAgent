@@ -72,9 +72,16 @@ class ModelProviderResponseError(ModelProviderError):
         self.status_code = status_code
 
 
+class ModelConversationTurn(BaseModel):
+    """One bounded, previously displayed conversation turn. Roles are assigned by the adapter."""
+    user_text: str = Field(min_length=1, max_length=1200)
+    assistant_text: str = Field(min_length=1, max_length=1800)
+
+
 class StructuredModelRequest(BaseModel):
     system_instruction: str
     data: dict[str, JsonValue]
+    conversation: list[ModelConversationTurn] = Field(default_factory=list, max_length=4)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 

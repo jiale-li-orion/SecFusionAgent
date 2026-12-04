@@ -765,6 +765,7 @@ async def test_verify_fix_boundary_runs_canonical_task_to_evidence_to_state_chai
         planner = ModelInvestigationPlanner(
             factory,
             provider,
+            now=lambda: NOW,
             materializer=ContextMaterializer(
                 platform_invariant_revision="platform-v1",
                 platform_invariant={
@@ -988,6 +989,7 @@ async def test_verify_fix_boundary_delegates_missing_fix_then_resumes_from_durab
         planner = ModelInvestigationPlanner(
             factory,
             provider,
+            now=lambda: NOW,
             materializer=ContextMaterializer(
                 platform_invariant_revision="platform-v1",
                 platform_invariant={

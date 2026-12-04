@@ -28,7 +28,7 @@ from packages.investigation.perception.contracts import (
     PerceptionStepResult,
     PhysicalPerceptionStep,
 )
-from packages.investigation.perception.runtime import PerceptionRuntime
+from packages.investigation.perception.runtime import LocalReadOperators, PerceptionRuntime
 from packages.investigation.runtime.contracts import InvestigationExecutionBoundary
 from packages.investigation.runtime.planner import ModelInvestigationPlanner
 from packages.investigation.runtime.role import InvestigationRoleRuntime
@@ -131,6 +131,7 @@ def create_configured_investigation_runtime(
         github_capability_registry(),
     )
     policy = load_runtime_policy(settings.runtime_policy_path)
+    local_reads = LocalReadOperators()
     planner = ModelInvestigationPlanner(
         session_factory,
         provider,
@@ -195,6 +196,7 @@ def create_configured_investigation_runtime(
             session_factory,
             registry,
             policy,
+            local_reads=local_reads,
         ),
         prompt_assembly_recorder=RuntimePromptAssemblyRecorder(),
         model_token_reservation_per_attempt=settings.model_token_reservation_per_attempt,
@@ -248,7 +250,8 @@ def create_configured_investigation_runtime(
                     budget,
                     github_source,
                 ),
-            )
+            ),
+            local_reads=local_reads,
         ),
         delegation_port=delegation,
         execution_boundary=RuntimeInvestigationExecutionBoundary(session_factory, execution),

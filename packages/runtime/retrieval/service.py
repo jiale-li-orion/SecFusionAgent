@@ -29,10 +29,12 @@ class RetrievalInvocationService:
                 RetrievalInvocationModel.product_session_id == product_session_id,
                 RetrievalInvocationModel.product_turn_index < before_turn_index,
                 RetrievalInvocationModel.request_digest == request.request_digest,
-                RetrievalInvocationModel.disposition.in_((
-                    RetrievalDisposition.EXECUTED.value,
-                    RetrievalDisposition.REUSED.value,
-                )),
+                RetrievalInvocationModel.disposition.in_(
+                    (
+                        RetrievalDisposition.EXECUTED.value,
+                        RetrievalDisposition.REUSED.value,
+                    )
+                ),
             )
             .order_by(
                 RetrievalInvocationModel.product_turn_index.desc(),
@@ -55,6 +57,7 @@ class RetrievalInvocationService:
         reuse_of_invocation_id: str | None = None,
         started_at: datetime | None = None,
         finished_at: datetime | None = None,
+        invocation_id: str | None = None,
     ) -> RetrievalInvocation:
         if disposition is RetrievalDisposition.FAILED:
             raise ValueError("failed retrieval requires record_failed")
@@ -64,7 +67,7 @@ class RetrievalInvocationService:
             raise ValueError("executed retrieval invocation cannot name reuse_of_invocation_id")
         instant = finished_at or datetime.now(UTC)
         model = RetrievalInvocationModel(
-            invocation_id=str(uuid4()),
+            invocation_id=invocation_id or str(uuid4()),
             request_owner_ref=request_owner_ref,
             product_session_id=product_session_id,
             product_turn_index=product_turn_index,
@@ -96,9 +99,10 @@ class RetrievalInvocationService:
         request: RetrievalRequestCoordinate,
         failure_class: str,
         started_at: datetime,
+        invocation_id: str | None = None,
     ) -> RetrievalInvocation:
         model = RetrievalInvocationModel(
-            invocation_id=str(uuid4()),
+            invocation_id=invocation_id or str(uuid4()),
             request_owner_ref=request_owner_ref,
             product_session_id=product_session_id,
             product_turn_index=product_turn_index,

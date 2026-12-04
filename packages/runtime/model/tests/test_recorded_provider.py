@@ -627,3 +627,79 @@ async def test_recorded_provider_keeps_failed_attempt_instead_of_overwriting_it(
             assert attempt.usage_json["measurement_source"] == ModelUsageSource.UNAVAILABLE.value
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 429])
+async def test_interactive_read_does_not_repeat_unchanged_limits_or_retry_before_reset(status):
+    engine, factory = await _database()
+    count = 0
+    try:
+        req = await _budgeted_request(factory, token_limit=100, retries=1)
+        req = req.model_copy(
+            update={
+                "metadata": {
+                    **req.metadata,
+                    "retry_truncated_output": False,
+                    "model_wall_seconds": 1,
+                }
+            }
+        )
+
+        def respond(request):
+            nonlocal count
+            count += 1
+            if status == 429:
+                return httpx.Response(429, headers={"Retry-After": "37"}, request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "id": "limited",
+                    "model": "fixture",
+                    "choices": [{"finish_reason": "length", "message": {"content": '{"value":'}}],
+                    "usage": {"total_tokens": 16, "prompt_tokens": 12, "completion_tokens": 4},
+                },
+                request=request,
+            )
+
+        from packages.shared.model_provider import ModelProviderError
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            provider = RecordedModelProvider(
+                factory,
+                OpenAICompatibleProvider(
+                    client,
+                    base_url="https://provider.example/v1",
+                    chat_model="fixture",
+                ),
+                retry_policy=ModelRetryPolicy(
+                    max_attempts=2, base_delay_seconds=0, max_delay_seconds=0
+                ),
+            )
+            with pytest.raises(ModelProviderError):
+                await provider.generate_structured(req, Result)
+        assert count == 1
+        async with factory() as session:
+            attempt = (await session.scalars(select(ModelAttemptModel))).one()
+            assert attempt.response_metadata_json["retry_scheduled"] is False
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_expired_turn_cannot_reopen_its_budget_in_a_later_model_stage():
+    engine, factory = await _database()
+    try:
+        inner = FlakyProvider()
+        req = await _budgeted_request(factory, token_limit=100, retries=1)
+        req = req.model_copy(update={"metadata": {
+            **req.metadata, "model_wall_seconds": 60, "model_deadline_epoch": 1.0,
+        }})
+        provider = RecordedModelProvider(
+            factory, inner, retry_policy=ModelRetryPolicy(max_attempts=2)
+        )
+        with pytest.raises(TimeoutError):
+            await provider.generate_structured(req, Result)
+        assert inner.calls == 0
+    finally:
+        await engine.dispose()

@@ -55,7 +55,8 @@ class ModelRetryPolicy:
         requested = getattr(exc, "retry_after_seconds", None)
         if not isinstance(requested, (int, float)) or isinstance(requested, bool):
             requested = 0.0
-        return min(self.max_delay_seconds, max(exponential, float(requested)))
+        # A provider's retry-after is a minimum. The client cap applies to its own backoff.
+        return max(min(self.max_delay_seconds, exponential), float(requested))
 
 
 class RecordedModelProvider:
@@ -146,6 +147,13 @@ class RecordedModelProvider:
             if coordinate.model_wall_seconds is not None
             else None
         )
+        deadline_epoch = _positive_number_metadata(request.metadata, "model_deadline_epoch")
+        if deadline_epoch is not None:
+            caller_deadline = monotonic() + max(0.0, deadline_epoch - datetime.now(UTC).timestamp())
+            logical_deadline_clock = (
+                caller_deadline if logical_deadline_clock is None
+                else min(logical_deadline_clock, caller_deadline)
+            )
         for ordinal in range(1, self._retry_policy.max_attempts + 1):
             model_attempt_id = str(uuid4())
             reservation_group_id = f"model-attempt:{model_attempt_id}"
@@ -215,19 +223,29 @@ class RecordedModelProvider:
             except (Exception, asyncio.CancelledError) as exc:
                 finished_at = datetime.now(UTC)
                 latency_ms = max(0, round((monotonic() - started_clock) * 1000))
+                response = exc.response_metadata if isinstance(exc, ModelProviderError) else None
                 retryable = bool(getattr(exc, "retryable", False))
-                has_retry = retryable and ordinal < self._retry_policy.max_attempts
+                unchanged_output_limit = (
+                    response is not None and response.finish_reason == "length"
+                    and request.metadata.get("retry_truncated_output") is False
+                )
+                has_retry = (
+                    retryable and not unchanged_output_limit
+                    and ordinal < self._retry_policy.max_attempts
+                )
                 retry_delay = (
                     self._retry_policy.delay_after(ordinal, exc)
                     if has_retry and isinstance(exc, Exception)
                     else None
                 )
-                if has_retry and logical_deadline_clock is not None:
+                if has_retry:
                     assert retry_delay is not None
-                    has_retry = monotonic() + retry_delay < logical_deadline_clock
+                    if logical_deadline_clock is not None:
+                        has_retry = monotonic() + retry_delay < logical_deadline_clock
+                    else:
+                        has_retry = retry_delay <= self._retry_policy.max_delay_seconds
                     if not has_retry:
                         retry_delay = None
-                response = exc.response_metadata if isinstance(exc, ModelProviderError) else None
                 failed_usage = _usage(response) if response is not None else ModelUsage()
                 async with self._session_factory() as session, session.begin():
                     budget_settlement = await self._settle_attempt_budget(

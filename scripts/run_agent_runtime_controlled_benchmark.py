@@ -1134,6 +1134,7 @@ async def _probe_perception_capability() -> ControlledProbeResult:
         planner = ModelInvestigationPlanner(
             factory,
             provider,
+            now=lambda: now,
             materializer=ContextMaterializer(
                 platform_invariant_revision="platform-v1",
                 platform_invariant={
@@ -1560,6 +1561,7 @@ async def _probe_delegated_enrichment_resume() -> ControlledProbeResult:
         planner = ModelInvestigationPlanner(
             factory,
             provider,
+            now=lambda: now,
             materializer=ContextMaterializer(
                 platform_invariant_revision="platform-v1",
                 platform_invariant={

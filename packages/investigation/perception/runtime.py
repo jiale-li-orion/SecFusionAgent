@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass, field
 from typing import cast
 
 from pydantic import JsonValue
@@ -27,15 +28,33 @@ from packages.investigation.perception.contracts import (
 )
 
 
+@dataclass(frozen=True)
+class LocalReadOperators:
+    """The local evidence and graph implementations used by this Perception runtime."""
+
+    evidence: EvidenceRetrievalOperator | None = field(default_factory=EvidenceRetrievalOperator)
+    graph: GraphRetrievalOperator | None = field(default_factory=GraphRetrievalOperator)
+
+    def semantic_classes(self) -> dict[str, str]:
+        registered = {}
+        if self.evidence is not None:
+            registered["evidence.read"] = PhysicalOperator.EVIDENCE.value
+        if self.graph is not None:
+            registered["graph.read"] = PhysicalOperator.GRAPH.value
+        return registered
+
+
 class PerceptionRuntime:
-    def __init__(self, physical_observation_port: PhysicalObservationPort | None = None) -> None:
+    def __init__(
+        self, physical_observation_port: PhysicalObservationPort | None = None,
+        *, local_reads: LocalReadOperators | None = None,
+    ) -> None:
         self._exact = ExactRetrievalOperator()
         self._structured = StructuredRetrievalOperator()
         self._lexical = LexicalRetrievalOperator()
         self._dense = DenseRetrievalOperator()
         self._document = DocumentRetrievalOperator()
-        self._graph = GraphRetrievalOperator()
-        self._evidence = EvidenceRetrievalOperator()
+        self._local_reads = local_reads or LocalReadOperators()
         self._assembler = CandidateAssembler()
         self._physical_observation_port = physical_observation_port
 
@@ -192,11 +211,13 @@ class PerceptionRuntime:
                 candidates=await self._document.bind_evidence(session, candidates),
             )
         if step.operator is PhysicalOperator.GRAPH:
+            if self._local_reads.graph is None:
+                return PerceptionStepResult(unresolved=["physical_operator_unavailable:graph"])
             object_ids = _subject_ids(payload, dependency)
             results = []
             for object_id in object_ids:
                 results.extend(
-                    await self._graph.neighbors(
+                    await self._local_reads.graph.neighbors(
                         session,
                         object_id=object_id,
                         direction=str(payload.get("direction", "out")),
@@ -206,6 +227,8 @@ class PerceptionRuntime:
                 )
             return PerceptionStepResult(candidates=results)
         if step.operator is PhysicalOperator.EVIDENCE:
+            if self._local_reads.evidence is None:
+                return PerceptionStepResult(unresolved=["physical_operator_unavailable:evidence"])
             target_ids = (
                 [str(payload["target_id"])] if payload.get("target_id") else
                 list(dict.fromkeys(item.relation_id for item in dependency if item.relation_id))
@@ -217,7 +240,7 @@ class PerceptionRuntime:
             for index, target_id in enumerate(target_ids):
                 share, remainder = divmod(budget, len(target_ids))
                 limit = share + int(index < remainder)
-                candidates = await self._evidence.for_target(
+                candidates = await self._local_reads.evidence.for_target(
                     session, target_kind=str(payload["target_kind"]), target_id=target_id,
                     limit=limit + 1,
                 )

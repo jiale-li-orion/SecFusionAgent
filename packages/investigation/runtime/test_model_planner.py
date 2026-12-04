@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -24,6 +24,7 @@ from packages.investigation.runtime.contracts import (
     InvestigationPlannerDecision,
     PerceptionAction,
     StatePatchAction,
+    StopAction,
 )
 from packages.investigation.runtime.planner import (
     ModelInvestigationPlanner,
@@ -44,6 +45,7 @@ from packages.investigation.state.contracts import (
 )
 from packages.investigation.state.service import InvestigationStateService
 from packages.runtime.budget import BudgetGovernor, BudgetLimits
+from packages.runtime.execution.service import ExecutionRunService
 from packages.shared.db import Base
 from packages.shared.model_provider import StructuredModelRequest
 from packages.sources.storage.models import SourceModel
@@ -53,7 +55,8 @@ from packages.task_runtime.context.materializer import (
     FragmentTrustClass,
     MaterializedFragment,
 )
-from packages.task_runtime.contracts.models import ContextManifest, TaskKind
+from packages.task_runtime.contracts.execution import ExecutionEnvelope
+from packages.task_runtime.contracts.models import ContextManifest, ExecutionProfile, TaskKind
 from packages.task_runtime.contracts.roles import canonical_roles
 from packages.task_runtime.storage.service import (
     create_task_run,
@@ -488,6 +491,9 @@ async def test_model_planner_materializes_skill_capability_and_runtime_owned_act
         assert first_request.metadata["model_token_reservation"] == 32768
         assert '"kind":"skill_manifest"' in first_request.system_instruction
         assert '"kind":"skill_procedure"' in first_request.system_instruction
+        assert '"kind":"skill_step"' in first_request.system_instruction
+        assert "Inspect the current fix candidate" in first_request.system_instruction
+        assert "Trace whether a release actually contains" not in first_request.system_instruction
         assert '"kind":"capability_cards"' in first_request.system_instruction
         assert first_request.metadata["assembly_hash"]
 
@@ -623,5 +629,66 @@ async def test_research_object_planner_excludes_cve_only_delegation() -> None:
         ))
         assert isinstance(action, PerceptionAction)
         assert action.request.target.query_text == "source mechanism"
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["tokens", "expired", "active"])
+async def test_planner_obeys_remaining_execution_budget_and_deadline(boundary: str) -> None:
+    engine, factory = await _database()
+    provider = _ModelProvider()
+    try:
+        run_id, _, contract, state, need, _ = await _seed(factory)
+        deadline = datetime.now(UTC) + timedelta(seconds=-5 if boundary == "expired" else 20)
+        async with factory() as session, session.begin():
+            await ExecutionRunService().create(
+                session,
+                ExecutionEnvelope(
+                    execution_id=f"execution:{run_id}",
+                    task_contract_id=contract.task_contract_id,
+                    task_run_id=run_id,
+                    role_revision="InvestigationRole@1",
+                    context_manifest_revision=1,
+                    execution_profile=ExecutionProfile.VERIFY,
+                    deadline_at=deadline,
+                    budget_ref=f"budget:{run_id}",
+                    policy_revision="policy-v1",
+                    network_policy="deny",
+                    side_effect_policy="read_only",
+                    sandbox_profile_revision="sandbox-v1",
+                ),
+            )
+            if boundary == "tokens":
+                await BudgetGovernor().reserve(
+                    session, account_id=f"budget:{run_id}", reservation_group_id="already-reserved",
+                    quantities={"model_tokens": Decimal(8 * 3 * 32768 - 1)},
+                )
+        planner = ModelInvestigationPlanner(
+            factory,
+            provider,
+            stream_name=STREAM,
+            materializer=ContextMaterializer(
+                platform_invariant_revision="platform-v1",
+                platform_invariant={"state_write": "StatePatch gate"},
+            ),
+        )
+        action = await planner.next_action(
+            InvestigationFrame(
+                task_run_id=run_id,
+                task_contract=contract,
+                state=state,
+                selected_need=need,
+                iteration=1,
+            )
+        )
+        if boundary == "active":
+            assert 0 < provider.requests[0].metadata["model_wall_seconds"] <= 20
+            assert provider.requests[0].metadata["model_token_reservation"] == 32768
+        else:
+            assert isinstance(action, StopAction)
+            assert action.reason == (
+                "budget_exhausted" if boundary == "tokens" else "deadline_reached"
+            )
+            assert provider.requests == []
     finally:
         await engine.dispose()

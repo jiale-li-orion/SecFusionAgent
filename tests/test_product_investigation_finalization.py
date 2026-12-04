@@ -18,7 +18,12 @@ from packages.investigation.runtime.test_model_planner import (
 from packages.investigation.runtime.test_model_planner import (
     _seed as _seed_planner,
 )
-from packages.investigation.state.contracts import ProposedState, StatePatch, StatePatchOperation
+from packages.investigation.state.contracts import (
+    EvidenceNeedContract,
+    ProposedState,
+    StatePatch,
+    StatePatchOperation,
+)
 from packages.investigation.state.service import InvestigationStateService
 from packages.investigation.storage.models import InvestigationCaseModel
 from packages.reasoning.model import DecisionPlannerResponse, InvestigationReportResponse
@@ -371,5 +376,43 @@ async def test_rejected_continuation_cannot_suppress_the_turn_report(lease) -> N
             assert current.current_decision["conclusions"] == []
             needs = await InvestigationStateService().list_evidence_needs(session, state.case_id)
             assert all("unbound-object" not in need.target_objects for need in needs)
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_known_release_with_outstanding_maintainer_contract_is_partial(lease) -> None:
+    engine, factory = await _database()
+    try:
+        run_id, state = await _completed_case(factory)
+        async with factory() as session, session.begin():
+            service = InvestigationStateService()
+            current = await service.get_state(session, state.case_id)
+            await service.open_evidence_need(
+                session,
+                case_id=current.case_id,
+                base_case_revision=current.case_revision,
+                need_id="open-vendor-advisory",
+                proposition_or_question=(
+                    "Which maintainer bulletin identifies the first fixed release?"
+                ),
+                purpose="verify_vendor_notice",
+                target_objects=current.targets,
+                evidence_contract=EvidenceNeedContract(required_source_roles=["primary"]),
+            )
+        provider = DecisionProvider()
+        await FinalizeInvestigationUseCase(factory, Settings(), provider, lease=lease).execute(
+            run_id
+        )
+        async with factory() as session:
+            result = (
+                await InvestigationStateService().get_state(session, state.case_id)
+            ).current_decision
+            assert result["stop_reason"] == "partial_evidence" and result["citations"]
+            assert any(
+                "maintainer bulletin" in entry and "primary" in entry
+                for entry in result["unknowns"]
+            )
+            assert "primary" in " ".join(row["text"] for row in result["report_paragraphs"])
+            assert (await session.get(InvestigationCaseModel, state.case_id)).status == "waiting"
     finally:
         await engine.dispose()

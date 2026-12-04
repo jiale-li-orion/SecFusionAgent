@@ -124,6 +124,14 @@ services:
       artifact-store-init:
         condition: service_completed_successfully
 
+  skill-registry-init:
+    <<: *app-runtime
+    restart: "no"
+    command: ["python", "-m", "scripts.sync_skills"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
   api:
     <<: *app-runtime
     command: ["uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
@@ -169,7 +177,7 @@ services:
 
   worker-collection:
     <<: *app-runtime
-    command: ["celery", "-A", "apps.worker.celery_app:celery_app", "worker", "-l", "INFO", "-Q", "collection", "--concurrency=4"]
+    command: ["celery", "-A", "apps.worker.celery_app:celery_app", "worker", "-l", "INFO", "-Q", "collection", "--autoscale=${SECFUSION_COLLECTION_WORKER_RANGE:-4,1}"]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -178,8 +186,20 @@ services:
 
   worker:
     <<: *app-runtime
-    command: ["celery", "-A", "apps.worker.celery_app:celery_app", "worker", "-l", "INFO", "-Q", "enrichment,investigation,indexing"]
+    command: ["celery", "-A", "apps.worker.celery_app:celery_app", "worker", "-l", "INFO", "-Q", "indexing", "--autoscale=${SECFUSION_INDEX_WORKER_RANGE:-8,2}"]
     depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis-broker:
+        condition: service_healthy
+
+  worker-investigation:
+    <<: *app-runtime
+    command: ["celery", "-A", "apps.worker.celery_app:celery_app", "worker", "-l", "INFO", "-Q", "investigation,enrichment", "--autoscale=${SECFUSION_INVESTIGATION_WORKER_RANGE:-4,1}"]
+    depends_on:
+      skill-registry-init:
+        condition: service_completed_successfully
+        required: false
       migrate:
         condition: service_completed_successfully
       redis-broker:

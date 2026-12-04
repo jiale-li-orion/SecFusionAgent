@@ -39,8 +39,13 @@ from packages.investigation.state.service import (
     InvestigationStateService,
     StatePatchRejected,
 )
-from packages.runtime.read import budget_limits, model_request_count
-from packages.shared.model_provider import ModelProviderResponseError
+from packages.runtime.read import BudgetExceeded, budget_limits, model_request_count
+from packages.shared.model_provider import (
+    ModelProviderMalformedOutputError,
+    ModelProviderRateLimited,
+    ModelProviderResponseError,
+    ModelProviderTransientError,
+)
 from packages.task_runtime.context.contracts import ContextRefresh
 from packages.task_runtime.context.service import refresh_context
 from packages.task_runtime.contracts.dependencies import task_dependency_reason
@@ -135,7 +140,25 @@ class InvestigationRoleRuntime:
                 return boundary
 
             before_state = _state_progress_signature(frame.state)
-            action = await self._planner.next_action(frame)
+            try:
+                action = await self._planner.next_action(frame)
+            except ModelProviderMalformedOutputError as exc:
+                # The recorded provider already handled the admissible attempts for this step.
+                # Invalid output grants no action. Keep the last committed case for finalization.
+                cut_short = (
+                    exc.response_metadata is not None
+                    and exc.response_metadata.finish_reason == "length"
+                )
+                reason = "planner_output_limit" if cut_short else "planner_invalid_output"
+                return await self._finish(run_id, frame, TaskRunStatus.BLOCKED, reason, iteration)
+            except (TimeoutError, ModelProviderTransientError) as exc:
+                if isinstance(exc, ModelProviderRateLimited):
+                    reason = "planner_rate_limited"
+                elif isinstance(exc, TimeoutError):
+                    reason = "planner_timeout"
+                else:
+                    reason = "planner_provider_unavailable"
+                return await self._finish(run_id, frame, TaskRunStatus.BLOCKED, reason, iteration)
 
             if action.kind is InvestigationActionKind.PERCEIVE:
                 assert isinstance(action, PerceptionAction)
@@ -257,6 +280,10 @@ class InvestigationRoleRuntime:
             last_percept,
             recent_percepts,
         )
+        await self._refresh_context_for_frame(run_id, frame)
+        completion = await self._completion(run_id, frame)
+        if completion is not None:
+            return completion
         return await self._finish(
             run_id,
             frame,
@@ -512,10 +539,16 @@ class InvestigationRoleRuntime:
                 target_refs=[action.request.target_object_id],
                 unresolved=["delegated_enrichment_unavailable"],
             )
-        result = await self._delegation_port.delegate_enrichment(
-            parent_run_id=run_id,
-            request=action.request,
-        )
+        try:
+            result = await self._delegation_port.delegate_enrichment(
+                parent_run_id=run_id,
+                request=action.request,
+            )
+        except BudgetExceeded:
+            # The adapter's child transaction rolled back. Keep the parent's verified state.
+            return await self._finish(
+                run_id, frame, TaskRunStatus.BLOCKED, "budget_exhausted", iteration
+            )
         async with self._session_factory() as session, session.begin():
             run = await get_task_run(session, run_id)
             await append_task_event(

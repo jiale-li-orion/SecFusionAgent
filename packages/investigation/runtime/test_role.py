@@ -436,6 +436,8 @@ async def test_investigation_role_honors_admitted_turn_budget_above_eight() -> N
         ).run(run_id)
         assert planner.calls == 10
         assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.stop_reason == "budget_exhausted"
+        assert outcome.result.open_need_ids == [need_id]
         assert outcome.result.iterations == 10
     finally:
         await engine.dispose()
@@ -556,7 +558,10 @@ class _NoDelegationPortPlanner:
 
 
 @pytest.mark.asyncio
-async def test_investigation_role_perceives_evidence_commits_state_and_completes() -> None:
+@pytest.mark.parametrize("agent_turns", [2, 3])
+async def test_investigation_role_perceives_evidence_commits_state_and_completes(
+    agent_turns: int,
+) -> None:
     engine, factory = await _database()
     try:
         async with factory() as session, session.begin():
@@ -566,6 +571,7 @@ async def test_investigation_role_perceives_evidence_commits_state_and_completes
                 case_id=case_id,
                 object_id=object_id,
                 need_id=need_id,
+                agent_turns=agent_turns,
             )
 
         outcome = await InvestigationRoleRuntime(
@@ -1214,5 +1220,79 @@ async def test_investigation_role_can_wait_without_completing_task_run() -> None
         assert outcome.run_status is TaskRunStatus.WAITING_DEPENDENCY
         assert outcome.result.open_need_ids == [need_id]
         assert outcome.result.stop_reason == "waiting_for_world_update"
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_child_budget_rejection_preserves_case_and_blocks_parent() -> None:
+    from packages.runtime.budget import BudgetExceeded
+
+    class UnfundedDelegation:
+        async def delegate_enrichment(self, *, parent_run_id, request):
+            raise BudgetExceeded("child allocation exceeds remaining tool calls")
+
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id
+            )
+        outcome = await InvestigationRoleRuntime(
+            factory, _DelegatePlanner(), delegation_port=UnfundedDelegation(),
+            stream_name=STREAM, now=lambda: NOW,
+        ).run(run_id)
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.stop_reason == "budget_exhausted"
+        async with factory() as session:
+            assert await InvestigationStateService().get_state(session, case_id)
+            assert (await get_task_run(session, run_id)).status is TaskRunStatus.BLOCKED
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "finish,reason", [("length", "planner_output_limit"), ("stop", "planner_invalid_output")]
+)
+async def test_invalid_planner_reply_preserves_the_last_valid_investigation_step(finish, reason):
+    from packages.shared.model_provider import (
+        ModelProviderMalformedOutputError,
+        ProviderResponseMetadata,
+    )
+
+    class InterruptedPlanner(_RepeatedInspectPlanner):
+        async def next_action(self, frame):
+            if self.calls == 1:
+                self.calls += 1
+                raise ModelProviderMalformedOutputError(
+                    "incomplete structured step",
+                    response_metadata=ProviderResponseMetadata(
+                        actual_model="fixture", finish_reason=finish
+                    ),
+                )
+            return await super().next_action(frame)
+
+    engine, factory = await _database()
+    try:
+        async with factory() as session, session.begin():
+            case_id, object_id, need_id, _ = await _seed_case_need_and_evidence(session)
+            run_id = await _create_run(
+                session, case_id=case_id, object_id=object_id, need_id=need_id, agent_turns=4
+            )
+        planner = InterruptedPlanner(object_id)
+        outcome = await InvestigationRoleRuntime(
+            factory,
+            planner,
+            stream_name=STREAM,
+            now=lambda: NOW,
+        ).run(run_id)
+        assert planner.calls == 2
+        assert outcome.run_status is TaskRunStatus.BLOCKED
+        assert outcome.result.case_id == case_id and outcome.result.stop_reason == reason
+        assert need_id in outcome.result.open_need_ids
+        async with factory() as session:
+            task = await get_task_run(session, run_id)
+            assert task.stop_reason == reason and task.result_ref
     finally:
         await engine.dispose()

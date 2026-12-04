@@ -7,12 +7,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from packages.intelligence.retrieval.validation import evidence_dependencies
+from packages.intelligence.retrieval.validation import (
+    evidence_dependencies,
+    touches_knowledge_changes,
+)
 from packages.investigation.cases.service import CaseService
 from packages.investigation.state.contracts import (
     CaseLifecycle,
     CaseStateEventType,
     EvidenceNeedStatus,
+    InvestigationState,
     InvestigationStateItem,
 )
 from packages.investigation.state.service import (
@@ -183,44 +187,64 @@ class WorldChangeService:
 WorldChangeInvalidationService = WorldChangeService
 
 
+async def _case_dependencies(
+    session: AsyncSession, state: InvestigationState
+) -> dict[str, set[str]]:
+    """World-coordinate ownership shared by event delivery and synchronous Case reads."""
+    needs = await session.scalars(
+        select(EvidenceNeedModel).where(EvidenceNeedModel.case_id == state.case_id)
+    )
+    objects = set(state.targets)
+    refs = set(_state_evidence_refs(state.confirmed))
+    for need in needs:
+        objects.update(need.target_objects)
+        refs.update(need.resolution_evidence_refs)
+    coordinates = {"object": objects, "claim": set(), "relation": set()}
+    for dep in await evidence_dependencies(session, sorted(refs)):
+        if dep.target_kind in coordinates:
+            coordinates[dep.target_kind].add(dep.target_id)
+    return {f"{kind}s": ids for kind, ids in coordinates.items()}
+
+
+async def case_requires_knowledge_refresh(
+    session: AsyncSession, state: InvestigationState, *, through_revision: int
+) -> bool:
+    since = state.last_world_revision
+    if since is None or since > through_revision:
+        return True
+    if since == through_revision:
+        return False
+    return await touches_knowledge_changes(
+        session, await _case_dependencies(session, state), since=since, through=through_revision
+    )
+
+
 async def relevant_case_ids(
     session: AsyncSession,
     change: KnowledgeChangeNotice,
 ) -> list[str]:
     """Deterministic relevance prefilter for refresh/WATCH wake routing."""
-
-    changed_objects = set(change.object_ids)
-    cases = list(await session.scalars(select(InvestigationCaseModel)))
+    changed = {
+        "objects": set(change.object_ids),
+        "claims": set(change.claim_ids),
+        "relations": set(change.relation_ids),
+    }
+    cases = list(await session.scalars(
+        select(InvestigationCaseModel).where(InvestigationCaseModel.status.not_in((
+            CaseLifecycle.CLOSED.value, CaseLifecycle.CANCELLED.value,
+        )))
+    ))
     relevant: list[str] = []
+    service = InvestigationStateService()
     for case in cases:
-        if case.status in {CaseLifecycle.CLOSED.value, CaseLifecycle.CANCELLED.value}:
-            continue
-        if changed_objects & set(case.target_object_ids):
+        if changed["objects"].intersection(case.target_object_ids):
             relevant.append(case.case_id)
             continue
-        state = await InvestigationStateService().get_state(session, case.case_id)
-        if await _evidence_refs_touch_change(
-            session,
-            _state_evidence_refs(state.confirmed),
-            change,
-        ):
+        state = await service.get_state(session, case.case_id)
+        dependencies = await _case_dependencies(session, state)
+        if any(ids & dependencies[kind] for kind, ids in changed.items()):
             relevant.append(case.case_id)
-            continue
-        needs = list(
-            await session.scalars(
-                select(EvidenceNeedModel).where(EvidenceNeedModel.case_id == case.case_id)
-            )
-        )
-        if any(changed_objects & set(need.target_objects) for need in needs):
-            relevant.append(case.case_id)
-            continue
-        if await _evidence_refs_touch_change(
-            session,
-            [ref for need in needs for ref in need.resolution_evidence_refs],
-            change,
-        ):
-            relevant.append(case.case_id)
-    return sorted(set(relevant))
+    return sorted(relevant)
 
 
 async def _stale_confirmed_items(

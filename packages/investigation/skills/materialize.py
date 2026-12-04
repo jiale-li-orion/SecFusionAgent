@@ -40,7 +40,16 @@ def materialize_skill_procedure(
     skill: SkillVersion,
     *,
     selection_reason: str,
+    active_step: bool = False,
 ) -> MaterializedFragment:
+    procedure = skill.procedure.model_dump(mode="json")
+    if active_step:
+        # The active step carries its instruction and guards. Its siblings keep their ordering.
+        procedure = {
+            "skill_id": skill.manifest.skill_id, "version": skill.manifest.version,
+            "step_ids": [step.step_id for step in skill.procedure.steps],
+            "budget_profile": skill.procedure.budget_profile,
+        }
     return MaterializedFragment.build(
         kind="skill_procedure",
         source_ref=skill.manifest.ref,
@@ -49,7 +58,7 @@ def materialize_skill_procedure(
         selection_reason=selection_reason,
         trust_class=FragmentTrustClass.PROCEDURAL,
         cache_class=FragmentCacheClass.TASK_STABLE,
-        content=cast(JsonValue, skill.procedure.model_dump(mode="json")),
+        content=cast(JsonValue, procedure),
     )
 
 
@@ -105,11 +114,23 @@ async def materialize_skill_selection(
     disclosure_level: SkillDisclosureLevel,
     step_id: str | None = None,
     store: SkillStore | None = None,
+    visible_capabilities: set[str] | None = None,
+    available_state_refs: set[str] | None = None,
+    procedure_entry: bool = False,
 ) -> list[MaterializedFragment]:
     if selection.selected_skill_ref is None:
         return []
     resolved_store = store or SkillStore()
     skill = await resolved_store.get(session, selection.selected_skill_ref)
+    if disclosure_level is SkillDisclosureLevel.PROCEDURE and visible_capabilities is not None:
+        eligible = [
+            step for step in skill.procedure.steps
+            if set(step.required_capability_classes) <= visible_capabilities
+            and set(step.required_state_refs) <= (available_state_refs or set())
+        ]
+        if len(eligible) == 1 or (procedure_entry and skill.procedure.steps[0] in eligible):
+            step_id = eligible[0].step_id
+            disclosure_level = SkillDisclosureLevel.STEP
     fragments = [
         materialize_skill_manifest(
             skill,
@@ -124,6 +145,7 @@ async def materialize_skill_selection(
         fragments.append(
             materialize_skill_procedure(
                 skill,
+                active_step=step_id is not None,
                 selection_reason=selection.selection_reason,
             )
         )

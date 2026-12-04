@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     zoomeye_api_key: str | None = None
     semantic_scholar_api_key: str | None = None
 
+    deepseek_search_api_key: str | None = None
     model_base_url: str | None = None
     model_api_key: str | None = None
     model_name: str | None = None

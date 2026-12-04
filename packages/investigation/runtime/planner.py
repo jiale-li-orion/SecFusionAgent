@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import UTC, datetime
 from hashlib import sha256
 from re import fullmatch
 from typing import Protocol, cast
@@ -26,7 +28,7 @@ from packages.investigation.skills.contracts import SkillDisclosureLevel
 from packages.investigation.skills.materialize import materialize_skill_selection
 from packages.investigation.skills.resolver import SkillResolutionContext, SkillResolver
 from packages.investigation.skills.service import SkillStore
-from packages.runtime.read import budget_limits
+from packages.runtime.read import BudgetExceeded, execution_deadline, remaining_model_tokens
 from packages.shared.model_provider import ModelProvider
 from packages.task_runtime.context.contracts import ContextRefresh
 from packages.task_runtime.context.materializer import (
@@ -214,6 +216,7 @@ class ModelInvestigationPlanner:
         prompt_assembly_recorder: PromptAssemblyRecorder | None = None,
         model_token_reservation_per_attempt: int = 32768,
         stream_name: str = "secfusion:task-events",
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         if model_token_reservation_per_attempt < 1:
             raise ValueError("model token reservation must be positive")
@@ -228,6 +231,7 @@ class ModelInvestigationPlanner:
         self._prompt_assembly_recorder = prompt_assembly_recorder or NullPromptAssemblyRecorder()
         self._model_token_reservation_per_attempt = model_token_reservation_per_attempt
         self._stream_name = stream_name
+        self._now = now or (lambda: datetime.now(UTC))
 
     async def next_action(self, frame: InvestigationFrame) -> InvestigationAction:
         capability_context = await self._capability_context_provider.resolve(
@@ -236,12 +240,6 @@ class ModelInvestigationPlanner:
         )
         async with self._session_factory() as session, session.begin():
             manifest = await get_task_context(session, frame.task_run_id)
-            limits = await budget_limits(session, manifest.budget_ref)
-            model_budget_available = (
-                limits is not None
-                and int(limits.get("model_tokens", "0"))
-                >= self._model_token_reservation_per_attempt
-            )
             context_fragments = await materialize_investigation_context_fragments(
                 session,
                 manifest,
@@ -293,6 +291,9 @@ class ModelInvestigationPlanner:
                 selection=selection,
                 disclosure_level=SkillDisclosureLevel.PROCEDURE,
                 store=self._skill_store,
+                visible_capabilities=set(capability_context.visible_capability_classes),
+                available_state_refs={fragment.source_ref for fragment in context_fragments},
+                procedure_entry=frame.iteration == 1 and frame.last_percept is None,
             )
             # A gate rejection is the latest feedback, but is not a source Percept in
             # recent_percepts. Keep it alongside the evidence needed to correct the patch.
@@ -319,11 +320,22 @@ class ModelInvestigationPlanner:
                 materializer=self._materializer,
                 disclosure_fragments=[
                     *capability_context.disclosure_fragments,
-                    *skill_fragments,
+                    *(
+                        item
+                        for item in skill_fragments
+                        if item.cache_class is FragmentCacheClass.TASK_STABLE
+                    ),
                     *([_SOURCE_EVIDENCE_GUIDANCE] if source_task else []),
                     *([_DELEGATION_RECOVERY_GUIDANCE] if delegation_failed else []),
                 ],
-                additional_dynamic_fragments=capability_context.dynamic_fragments,
+                additional_dynamic_fragments=[
+                    *capability_context.dynamic_fragments,
+                    *(
+                        item
+                        for item in skill_fragments
+                        if item.cache_class is FragmentCacheClass.STATE_DYNAMIC
+                    ),
+                ],
                 ephemeral_fragments=ephemeral,
                 runtime_disclosure_refs=(
                     capability_context.runtime_disclosure_refs
@@ -339,6 +351,15 @@ class ModelInvestigationPlanner:
                 context_manifest_ref=f"context:{manifest.context_id}",
             )
 
+        async with self._session_factory() as session, session.begin():
+            remaining = await remaining_model_tokens(session, manifest.budget_ref)
+            deadline = await execution_deadline(session, assembly.execution_id)
+        wall_seconds = (deadline - self._now()).total_seconds() if deadline is not None else None
+        if wall_seconds is not None and wall_seconds <= 0:
+            return StopAction(reason="deadline_reached")
+        if remaining is not None and remaining < self._model_token_reservation_per_attempt:
+            return StopAction(reason="budget_exhausted")
+
         prompt_revision = (
             "investigation-model-v4-source" if source_task else "investigation-model-v1"
         )
@@ -348,6 +369,7 @@ class ModelInvestigationPlanner:
                 "metadata": {
                     **request.metadata,
                     "model_purpose": "m5.investigation_plan",
+                "retry_truncated_output": False,
                     "prompt_revision": prompt_revision,
                     "request_owner_ref": f"task-run:{frame.task_run_id}",
                     "execution_id": assembly.execution_id,
@@ -359,9 +381,10 @@ class ModelInvestigationPlanner:
                         {
                             "model_token_reservation": self._model_token_reservation_per_attempt,
                         }
-                        if model_budget_available
+                        if remaining is not None
                         else {}
                     ),
+                    **({"model_wall_seconds": wall_seconds} if wall_seconds is not None else {}),
                     "planner": prompt_revision,
                     "iteration": frame.iteration,
                     "selected_need_id": (
@@ -377,10 +400,18 @@ class ModelInvestigationPlanner:
             if "Vulnerability" in object_types
             else SourceInvestigationPlannerDecision
         )
-        decision = cast(
-            InvestigationPlannerDecision | SourceInvestigationPlannerDecision,
-            await self._provider.generate_structured(request, response_model),
-        )
+        try:
+            decision = cast(
+                InvestigationPlannerDecision | SourceInvestigationPlannerDecision,
+                await self._provider.generate_structured(request, response_model),
+            )
+        except BudgetExceeded:
+            # A retry or a concurrent reservation can consume the allowance after the read.
+            return StopAction(reason="budget_exhausted")
+        except TimeoutError:
+            if deadline is not None and self._now() >= deadline:
+                return StopAction(reason="deadline_reached")
+            raise
         return _normalize_action(
             decision.action,
             frame=frame,
