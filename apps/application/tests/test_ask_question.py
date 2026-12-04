@@ -35,6 +35,7 @@ from packages.intelligence.storage.knowledge_models import (
     ClaimModel,
     EvidenceLinkModel,
     ExternalIdentifierModel,
+    KnowledgeChangeModel,
     KnowledgeRevisionModel,
     ObjectModel,
     RelationModel,
@@ -514,7 +515,7 @@ async def test_lookup_replaces_unsupported_model_fact_with_validated_boundary() 
         async with factory() as session:
             result = await _use_case(provider).execute(session, AskQuestionCommand(
                 principal="user:test", request_id="question-invalid-decision",
-                question=f"What is the CVSS score for {CVE}?", cve_id=CVE,
+                question=f"Explain the severity and affected scope of {CVE}.", cve_id=CVE,
             ))
             assert result.decision is not None
             assert result.decision.stop_reason == "evidence_validation_failed"
@@ -610,7 +611,8 @@ async def test_pre_context_retrieval_failure_records_attempt_without_empty_sessi
 
 
 @pytest.mark.asyncio
-async def test_retrieve_session_refreshes_stale_live_case_through_investigation() -> None:
+@pytest.mark.parametrize("related", [True, False])
+async def test_retrieve_session_refreshes_only_relevant_changes(related: bool) -> None:
     engine, factory = await _factory()
     provider = _Provider(
         DecisionPlannerResponse(
@@ -637,16 +639,16 @@ async def test_retrieve_session_refreshes_stale_live_case_through_investigation(
         await _complete_investigation_episode(factory, first.investigation.case_id)
 
         async with factory() as session, session.begin():
-            session.add(
-                KnowledgeRevisionModel(
-                    cause_processing_run_id=None,
-                    cause_observation_id=None,
-                    committed_at=NOW,
-                )
-            )
+            revision = KnowledgeRevisionModel(committed_at=NOW)
+            session.add(revision)
+            await session.flush()
+            session.add(KnowledgeChangeModel(
+                change_id="question-case-change", revision=revision.revision, committed_at=NOW,
+                changed_ids={"objects": [OBJECT_ID if related else "unrelated-object"]},
+            ))
 
         async with factory() as session:
-            followup = await _use_case(provider).execute(
+            followup = await _use_case(provider, retrieval=_FixtureRetrieval()).execute(
                 session,
                 AskQuestionCommand(
                     principal="user:test",
@@ -657,16 +659,22 @@ async def test_retrieve_session_refreshes_stale_live_case_through_investigation(
                 ),
             )
 
-        assert followup.mode == "accepted"
         assert followup.turn_index == 2
-        assert followup.investigation is not None
-        assert followup.investigation.case_id == first.investigation.case_id
-        assert provider.requests == []
+        assert followup.mode == ("accepted" if related else "completed")
+        if related:
+            assert followup.investigation is not None
+            assert followup.investigation.case_id == first.investigation.case_id
+            assert provider.requests == []
+        else:
+            assert followup.decision is not None
+            assert len(provider.requests) == 1
         async with factory() as session:
-            assert int(
-                await session.scalar(select(func.count()).select_from(RetrievalInvocationModel))
-                or 0
-            ) == 0
+            investigations = await session.scalar(
+                select(func.count()).select_from(TaskRunModel).where(
+                    TaskRunModel.role_id == "InvestigationRole"
+                )
+            )
+            assert investigations == (2 if related else 1)
             assert int(
                 await session.scalar(select(func.count()).select_from(TaskRunModel)) or 0
             ) == 2
@@ -1977,7 +1985,7 @@ async def test_question_runtime_terminates_failed_model_attempt() -> None:
                     AskQuestionCommand(
                         principal="user:test",
                         request_id="question-failure-1",
-                        question=f"What is the CVSS score for {CVE}?",
+                        question=f"Explain the severity and affected scope of {CVE}.",
                         cve_id=CVE,
                     ),
                 )
@@ -1993,7 +2001,13 @@ async def test_question_runtime_terminates_failed_model_attempt() -> None:
 
 @pytest.mark.asyncio
 async def test_question_timeout_returns_retryable_problem_after_terminating_runtime() -> None:
+    from unittest.mock import AsyncMock
+
     from apps.application.errors import DeadlineExceededError
+
+    retrieval = AsyncMock(spec=LexicalRetrievalOperator)
+    retrieval.search.return_value = []
+    retrieval.search_compact_name.return_value = []
 
     class TimedOutProvider:
         name = 'timeout-fixture'
@@ -2006,10 +2020,15 @@ async def test_question_timeout_returns_retryable_problem_after_terminating_runt
     try:
         async with factory() as session:
             with pytest.raises(DeadlineExceededError) as failure:
-                await _use_case(TimedOutProvider()).execute(session, AskQuestionCommand(
-                    principal='user:test', request_id='question-timeout',
-                    question=f'What is the CVSS score for {CVE}?', cve_id=CVE,
-                ))
+                await _use_case(TimedOutProvider(), retrieval=retrieval).execute(
+                    session,
+                    AskQuestionCommand(
+                        principal="user:test",
+                        request_id="question-timeout",
+                        question="Unmatched fixture quux90347",
+                        task_kind=TaskKind.RETRIEVE,
+                    ),
+                )
             assert failure.value.retryable
             assert failure.value.context['timeout_seconds'] == 5
         async with factory() as session:
@@ -2113,5 +2132,457 @@ async def test_natural_followup_can_repeat_case_cve_but_cannot_change_it() -> No
                     principal="user:test", request_id="cve-intent-escape",
                     session_id=first.session_id, question="继续调查 CVE-2026-99999 的修复版本",
                 ))
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_public_chat_reads_supported_scalar_with_no_model_or_retrieval() -> None:
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            result = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="exact-cvss",
+                    question=f"{CVE}的 CVSS 评分是多少？",  # noqa: RUF001
+                ),
+            )
+            assert result.execution_profile == "DIRECT"
+            assert result.decision is not None
+            assert result.decision.answer["cvss_score"] == 9.8
+            assert result.decision.conclusions[0].statement == PROPOSITION
+            assert [item.evidence_ref for item in result.decision.citations] == [
+                f"evidence:{EVIDENCE_ID}"
+            ]
+            assert "CVSS 评分为 9.8" in result.decision.report_paragraphs[0].text
+            assert (
+                await session.scalar(select(func.count()).select_from(RetrievalInvocationModel))
+                == 0
+            )
+            assert (
+                await session.scalar(select(func.count()).select_from(InvestigationCaseModel)) == 0
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "expected"), [
+    ("什么是 CVSS？", "技术严重性"),  # noqa: RUF001
+    ("CVSS 与 EPSS 有什么区别？", "概率"),  # noqa: RUF001
+    ("你好，你能做什么？", "查询漏洞评分和来源"),  # noqa: RUF001
+])
+async def test_general_questions_answer_without_incident_evidence(
+    question: str, expected: str
+) -> None:
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            result = await _use_case(None).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="general-help", question=question,
+            ))
+            assert result.decision is not None
+            assert expected in result.decision.report_paragraphs[0].text
+            assert result.decision.stop_reason == "methodology_guidance"
+            assert result.decision.citations == []
+            assert (
+                await session.scalar(select(func.count()).select_from(RetrievalInvocationModel))
+                == 0
+            )
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_session_elaboration_uses_displayed_assistant_and_no_global_search() -> None:
+    class NoSearch(_FixtureRetrieval):
+        async def search(self, *args, **kwargs):
+            raise AssertionError("elaboration of an explanation should not query the corpus")
+
+    engine, factory = await _factory()
+    provider = _Provider(DecisionPlannerResponse(action=FinalDecisionProposal(
+        answer_payload={"response_type": "methodology"},
+        report_paragraphs=[DecisionReportParagraph(text="例如，先查看一条漏洞评分引用，再打开公告核对。")],  # noqa: RUF001
+        stop_reason="methodology_guidance",
+    )))
+    try:
+        async with factory() as session:
+            first = await _use_case(None).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="dialog-first", question="什么是证据链？"))  # noqa: RUF001
+            second = await _use_case(provider, retrieval=NoSearch()).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="dialog-example",
+                    question="举个例子？",  # noqa: RUF001
+                    session_id=first.session_id,
+                ),
+            )
+            assert second.decision.stop_reason == "methodology_guidance"
+            assert second.turn_index == 2
+            request = provider.requests[0]
+            assert len(request.conversation) == 1
+            assert request.conversation[0].user_text == "什么是证据链？"  # noqa: RUF001
+            assert (
+                request.conversation[0].assistant_text == first.decision.report_paragraphs[0].text
+            )
+            assert request.data["investigation_state"]["targets"] == []
+            assert (
+                await session.scalar(select(func.count()).select_from(RetrievalInvocationModel))
+                == 0
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_correction_and_plural_followup_bind_current_evidence_for_both_subjects() -> None:
+    engine, factory = await _factory()
+    second_cve = "CVE-2026-51516"
+    try:
+        async with factory() as session, session.begin():
+            revision = await session.scalar(select(func.max(KnowledgeRevisionModel.revision)))
+            obj = ObjectModel(object_id="other-qa-vuln", object_type="Vulnerability",
+                canonical_key=f"cve:{second_cve}", properties={}, created_revision=revision)
+            session.add(obj)
+            session.add(ExternalIdentifierModel(external_identifier_id="other-qa-cve-id",
+                namespace="cve", value=second_cve, object_id=obj.object_id))
+            session.add(ClaimModel(claim_id="other-qa-claim", subject_id=obj.object_id,
+                predicate="cvss_score", value=4.2, qualifier={}, origin="source_asserted",
+                lifecycle="accepted", created_revision=revision))
+            first_link = await session.get(EvidenceLinkModel, EVIDENCE_ID)
+            session.add(EvidenceLinkModel(evidence_link_id="other-qa-evidence", target_kind="claim",
+                target_id="other-qa-claim", observation_id=first_link.observation_id,
+                locator={"field": "other_cvss_score"}, locator_hash="other-qa-locator"))
+        provider = _Provider(DecisionPlannerResponse(action=FinalDecisionProposal(
+            answer_payload={}, stop_reason="evidence_sufficient")))
+        async with factory() as session:
+            first = await _use_case(None).execute(session, AskQuestionCommand(principal="user:test",
+                request_id="subjects-original", question=f"{CVE} 的 CVSS 评分是多少？"))  # noqa: RUF001
+            second = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="subjects-corrected",
+                    question=f"改问 {second_cve} 的 CVSS 评分是多少？",  # noqa: RUF001
+                    session_id=first.session_id,
+                ),
+            )
+            assert second.decision.answer["cvss_score"] == 4.2
+            comparison = await _use_case(provider, retrieval=_FixtureRetrieval()).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="subjects-compare",
+                    question="这两个漏洞哪个 CVSS 评分更高？",  # noqa: RUF001
+                    session_id=first.session_id,
+                ),
+            )
+            assert comparison.turn_index == 3 and comparison.mode == "completed"
+            assert provider.requests == []
+            assert comparison.decision.answer["scores"] == {CVE: 9.8, second_cve: 4.2}
+            assert comparison.decision.answer["higher"] == CVE
+            assert {item.evidence_ref for item in comparison.decision.citations} == {
+                f"evidence:{EVIDENCE_ID}", "evidence:other-qa-evidence",
+            }
+            qualitative = await _use_case(provider, retrieval=_FixtureRetrieval()).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="subjects-qualitative",
+                    session_id=first.session_id,
+                    question="这两个漏洞的 CVSS 评分差异能够说明哪些处置问题？",  # noqa: RUF001
+                ),
+            )
+            assert qualitative.turn_index == 4
+            state = provider.requests[0].data["investigation_state"]
+            assert set(state["targets"]) == {OBJECT_ID, obj.object_id}
+            assert {item["proposition"] for item in state["confirmed"]} >= {
+                PROPOSITION,
+                f"cve:{second_cve} cvss_score = 4.2",
+            }
+            fresh = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="subjects-new-topic",
+                    question="换个话题，什么是 KEV？",  # noqa: RUF001
+                    session_id=first.session_id,
+                ),
+            )
+            assert fresh.decision.stop_reason == "methodology_guidance"
+            assert fresh.decision.citations == []
+            assert (
+                await session.scalar(select(func.count()).select_from(RetrievalInvocationModel))
+                == 0
+            )
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_pending_followup_blocks_duplicate_calls_and_completed_request_replays() -> (
+    None
+):
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            first = await _use_case(None).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="overlap-first", question="什么是 CVSS？"))  # noqa: RUF001
+        caller = AskQuestionCommand(
+            principal="user:test",
+            request_id="overlap-followup",
+            session_id=first.session_id,
+            question="举个例子？",  # noqa: RUF001
+            idempotency_key="same-principal-followup",
+        )
+
+        class ConcurrentCheck(_Provider):
+            async def generate_structured(self, request, response_model):
+                async with factory() as competing:
+                    with pytest.raises(LifecycleConflictError, match="previous question"):
+                        await _use_case(None).execute(competing, caller.model_copy(update={
+                            "request_id": "overlap-other", "idempotency_key": "other-request"}))
+                    await competing.rollback()
+                return await super().generate_structured(request, response_model)
+
+        provider = ConcurrentCheck(DecisionPlannerResponse(action=FinalDecisionProposal(
+            report_paragraphs=[DecisionReportParagraph(text="先核对两个评分所用的版本。")],
+            stop_reason="methodology_guidance")))
+        async with factory() as session:
+            accepted = await _use_case(provider).execute(session, caller)
+        async with factory() as session:
+            replay = await _use_case(None).execute(
+                session, caller.model_copy(update={"request_id": "later-replay"})
+            )
+            assert replay == accepted
+            assert len(provider.requests) == 1
+            assert (
+                await session.scalar(select(func.count()).select_from(QuestionSessionTurnModel))
+                == 2
+            )
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_outdated_response_cannot_attach_to_a_newer_conversation_head() -> None:
+    from apps.application.question_sessions import QuestionSessionStore
+
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            first = await _use_case(None).execute(session, AskQuestionCommand(
+                principal="user:test", request_id="old-head-first", question="什么是证据链？"))  # noqa: RUF001
+
+        class LateAnswer(_Provider):
+            async def generate_structured(self, request, response_model):
+                # A different turn has already published while this provider response was delayed.
+                async with factory() as winner, winner.begin():
+                    await QuestionSessionStore().append_turn(
+                        winner,
+                        session_id=first.session_id,
+                        principal="user:test",
+                        request_id="winning-turn",
+                        question="下一问",
+                        task_kind="retrieve",
+                        target_object_ids=[],
+                        knowledge_revision=1,
+                        context_id=None,
+                        decision_ref=first.decision.decision_id,
+                        investigation_ref=None,
+                    )
+                return await super().generate_structured(request, response_model)
+
+        provider = LateAnswer(
+            DecisionPlannerResponse(
+                action=FinalDecisionProposal(
+                    report_paragraphs=[DecisionReportParagraph(text="例如查看来源。")],
+                    stop_reason="methodology_guidance",
+                )
+            )
+        )
+        async with factory() as session:
+            with pytest.raises(LifecycleConflictError, match="another turn was published"):
+                await _use_case(provider).execute(
+                    session,
+                    AskQuestionCommand(
+                        principal="user:test",
+                        request_id="late-provider-result",
+                        question="举个例子？",  # noqa: RUF001
+                        session_id=first.session_id,
+                    ),
+                )
+        async with factory() as session:
+            assert (
+                await session.scalar(select(func.count()).select_from(QuestionSessionTurnModel))
+                == 2
+            )
+            stopped = await session.scalar(
+                select(TaskRunModel).where(TaskRunModel.stop_reason == "conversation_head_changed")
+            )
+            assert stopped is not None and stopped.status == "blocked"
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "locale", "expected"),
+    [
+        ("?", None, "你想了解什么"),
+        (" ？ ? … ", "zh", "你想了解什么"),  # noqa: RUF001
+        ("??", "en", "What would you like"),
+        ("谢谢！", None, "不客气"),  # noqa: RUF001
+        ("thanks!", None, "welcome"),
+        ("继续", None, "你想了解什么"),
+    ],
+)
+async def test_short_conversation_turns_work_without_model_or_search(
+    text, locale, expected
+) -> None:
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            result = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="short-question",
+                    question=text,
+                    ui_locale=locale,
+                ),
+            )
+            assert expected in result.decision.report_paragraphs[0].text
+            assert result.decision.stop_reason in {
+                "clarification_needed",
+                "conversation_acknowledgement",
+            }
+            assert (
+                await session.scalar(select(func.count()).select_from(RetrievalInvocationModel))
+                == 0
+            )
+            assert (
+                await session.scalar(select(func.count()).select_from(InvestigationCaseModel)) == 0
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_question_mark_keeps_real_subject_and_locale_across_session() -> None:
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            original = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="mark-origin",
+                    question=f"What is the CVSS score for {CVE}?",
+                ),
+            )
+            mark = await _use_case(None).execute(session, AskQuestionCommand(principal="user:test",
+                request_id="mark-again", session_id=original.session_id, question="?"))
+            assert mark.decision.stop_reason == "clarification_needed"
+            assert (
+                CVE in mark.decision.report_paragraphs[0].text
+                and "earlier question" in mark.decision.report_paragraphs[0].text
+            )
+            resumed = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="mark-back",
+                    session_id=original.session_id,
+                    question="它的 CVSS 评分是多少？",  # noqa: RUF001
+                ),
+            )
+            assert resumed.decision.answer["cvss_score"] == 9.8
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_social_checkin_never_runs_the_open_case_and_followup_resumes_the_same_case() -> None:
+    from apps.application.question_dialogue import dialogue_intent
+
+    for question in ("你还能查这个CVE吗", "这个服务还好吗", "谢谢，帮我查个公告"):  # noqa: RUF001
+        assert dialogue_intent(question) is None
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            first = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="social-case",
+                    question=f"调查 {CVE} 的修复情况",
+                ),
+            )
+        cid = first.investigation.case_id
+        async with factory() as session:
+            for index, question in enumerate(
+                ("你还好吗", "你在吗", "忙吗", "非常感谢你的耐心解答")
+            ):
+                reply = await _use_case(None).execute(
+                    session,
+                    AskQuestionCommand(
+                        principal="user:test",
+                        request_id=f"social-case-{index}",
+                        question=question,
+                        session_id=first.session_id,
+                        ui_locale="zh",
+                    ),
+                )
+                assert reply.mode == "completed"
+                assert reply.decision.stop_reason == "conversation_acknowledgement"
+                assert reply.decision.citations == []
+                assert ("不客气" if index == 3 else "我在") in reply.decision.report_paragraphs[
+                    0
+                ].text
+            assert (
+                await session.scalar(select(func.count()).select_from(RetrievalInvocationModel))
+                == 0
+            )
+            assert (
+                await session.scalar(select(func.count()).select_from(InvestigationCaseModel)) == 1
+            )
+        await _complete_investigation_episode(factory, cid)
+        async with factory() as session:
+            again = await _use_case(None).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test",
+                    request_id="social-resume",
+                    question="继续调查此漏洞的修复状态",
+                    session_id=first.session_id,
+                ),
+            )
+            assert again.investigation.case_id == cid
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_question_deadline_preserves_the_available_verified_evidence():
+    class Slow:
+        name, version = "fixture", "1"
+
+        async def generate_structured(self, request, response_model):
+            assert request.metadata["model_deadline_epoch"] > 0
+            raise TimeoutError("user deadline")
+
+    engine, factory = await _factory()
+    try:
+        async with factory() as session:
+            result = await _use_case(Slow()).execute(
+                session,
+                AskQuestionCommand(
+                    principal="user:test", request_id="partial-timeout",
+                    question=f"Explain the severity and affected scope of {CVE}.", cve_id=CVE,
+                ),
+            )
+            assert result.decision is not None
+            assert result.decision.stop_reason == "partial_evidence"
+            assert result.decision.answer["generation_status"] == "deadline"
+            assert result.decision.citations
     finally:
         await engine.dispose()

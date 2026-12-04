@@ -17,7 +17,11 @@ from apps.decision_runtime import (
 )
 from packages.investigation.cases.service import CaseService
 from packages.investigation.state.continuation import ContinuationRequest
-from packages.investigation.state.contracts import InvestigationState
+from packages.investigation.state.contracts import (
+    EvidenceNeed,
+    EvidenceNeedStatus,
+    InvestigationState,
+)
 from packages.investigation.state.service import InvestigationStateService
 from packages.reasoning.decision import (
     ConclusionType,
@@ -150,6 +154,14 @@ class FinalizeInvestigationUseCase:
                         state = await service.get_state(session, state.case_id)
                         proposal = _partial_evidence_report(state, gap=gap)
                         incomplete = True
+                    outstanding = await service.list_evidence_needs(
+                        session,
+                        state.case_id,
+                        statuses={EvidenceNeedStatus.OPEN, EvidenceNeedStatus.BLOCKED},
+                    )
+                    if outstanding:
+                        proposal = _reflect_open_evidence_needs(state, proposal, outstanding)
+                        incomplete = True
                     outcome = await DecisionRuntime().commit_proposal(
                         session,
                         state=state,
@@ -240,6 +252,47 @@ def _insufficient_evidence_report(state: InvestigationState) -> DecisionDraft:
         report_paragraphs=[DecisionReportParagraph(text=paragraph)],
         stop_reason="evidence_insufficient",
         model_prompt_revision="decision-insufficient-v1",
+    )
+
+
+def _reflect_open_evidence_needs(
+    state: InvestigationState, draft: DecisionDraft, needs: list[EvidenceNeed],
+) -> DecisionDraft:
+    chinese = any(chr(0x4e00) <= char <= chr(0x9fff) for char in state.goal)
+    role_names = {
+        "primary": "发布方或维护者的一手材料",
+        "authority": "权威来源",
+        "secondary": "二手来源",
+    }
+    gaps = []
+    for need in needs:
+        roles = need.evidence_contract.required_source_roles
+        if roles and chinese:
+            labels = "、".join(role_names.get(role, role) for role in roles)
+            gap = f"{need.proposition_or_question} 仍需{labels}。"
+        elif roles:
+            gap = f"{need.proposition_or_question} Required source role: {', '.join(roles)}."
+        else:
+            gap = need.proposition_or_question
+        gaps.append(gap)
+    if state.confirmed and (draft.stop_reason != "partial_evidence" or not draft.unknowns):
+        # Keep verified facts while the source requirement remains open.
+        draft = _partial_evidence_report(state, gap=gaps[0])
+    elif not state.confirmed:
+        draft = _insufficient_evidence_report(state)
+    unknowns = list(dict.fromkeys([*draft.unknowns, *gaps]))
+    paragraphs = list(draft.report_paragraphs)
+    if gaps[0] not in " ".join(item.text for item in paragraphs):
+        prefix = "仍待核实：" if chinese else "Still to verify: "  # noqa: RUF001
+        paragraphs.append(DecisionReportParagraph(text=(prefix + gaps[0])[:2399]))
+    return draft.model_copy(
+        update={
+            "unknowns": unknowns,
+            "report_paragraphs": paragraphs,
+            "report_layout": draft.report_layout
+            if len(paragraphs) == len(draft.report_paragraphs)
+            else None,
+        }
     )
 
 

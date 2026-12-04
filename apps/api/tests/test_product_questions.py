@@ -5,12 +5,13 @@ from datetime import UTC, datetime
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from apps.api.dependencies import database_session
 from apps.api.main import create_app
 from apps.api.tests.account_fixtures import account_headers, seed_test_accounts
+from apps.application.command_idempotency import ProductCommandRecordModel
 from apps.application.question_sessions import QuestionSessionStore
 from apps.runtime_models import register_runtime_models
 from packages.intelligence.storage.knowledge_models import (
@@ -20,6 +21,7 @@ from packages.intelligence.storage.knowledge_models import (
 )
 from packages.reasoning.decision import DecisionResult
 from packages.reasoning.storage import DecisionResultStore
+from packages.runtime.model.storage import ModelAttemptModel, ModelRequestModel
 from packages.shared.config import get_settings
 from packages.shared.db import Base
 from packages.task_runtime.contracts.models import TaskRunStatus
@@ -133,7 +135,8 @@ async def test_question_command_replay_keeps_one_case_and_one_session_turn() -> 
             assert history.status_code == 200
             assert len(history.json()["turns"]) == 1
             changed = await client.post(
-                "/api/v1/questions", headers={"Idempotency-Key": "question-one"},
+                "/api/v1/questions",
+                headers={"Idempotency-Key": "question-one"},
                 json={**payload, "question": "Different question"},
             )
             assert changed.status_code == 409
@@ -146,6 +149,11 @@ async def test_question_command_replay_keeps_one_case_and_one_session_turn() -> 
             assert stream.status_code == 200
             assert "event: result\n" in stream.text
             assert first.json()["session_id"] in stream.text
+            cached = await client.get(
+                "/api/v1/questions/receipt", headers={"Idempotency-Key": "question-one"}
+            )
+            assert cached.status_code == 200
+            assert cached.json() == {"status": "completed", "result": first.json()}
     finally:
         await engine.dispose()
 
@@ -455,5 +463,208 @@ async def test_product_question_lookup_requires_configured_model_provider() -> N
         assert response.status_code == 503
         assert response.headers["content-type"].startswith("application/problem+json")
         assert response.json()["code"] == "dependency_unavailable"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_history_decisions_are_batched_within_the_authorized_turn_page() -> None:
+    from sqlalchemy import event
+
+    from packages.investigation.cases.service import CaseService
+    from packages.investigation.state.contracts import CaseStateEventType
+    from packages.investigation.storage.models import CaseStateEventModel
+
+    engine, factory = await _database()
+    app = create_app()
+    app.state.session_factory = factory
+
+    async def override_session() -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[database_session] = override_session
+    try:
+        async with factory() as session, session.begin():
+            case = await CaseService().create(
+                session,
+                task_signature="historical",
+                target_object_ids=[],
+                goal="Recover a saved note",
+                initial_knowledge_revision=None,
+            )
+            session_store = QuestionSessionStore(now=lambda: NOW)
+            for index, name in enumerate(("earlier", "legacy", "missing", "new", "other-session")):
+                decision = DecisionResult(
+                    decision_id=name,
+                    case_id=case.case_id,
+                    case_revision=1,
+                    answer_payload={"answer": name},
+                    stop_reason="complete",
+                    model_prompt_revision="test",
+                )
+                if name == "legacy":
+                    payload = decision.model_dump(mode="json")
+                    payload["report_paragraphs"] = [
+                        {"text": "A retained note.", "evidence_refs": []}
+                    ]
+                    payload["report_layout"] = {"title": "Historical note"}
+                    session.add(
+                        CaseStateEventModel(
+                            event_id="legacy-event",
+                            case_id=case.case_id,
+                            case_revision=1,
+                            base_case_revision=0,
+                            patch_id=name,
+                            operation_index=0,
+                            event_type=CaseStateEventType.DECISION_CHANGED.value,
+                            writer="test",
+                            reason_code="test",
+                            payload={"decision": payload},
+                            created_at=NOW,
+                        )
+                    )
+                elif name != "missing":
+                    await DecisionResultStore(now=lambda: NOW).persist(session, decision)
+                await session_store.append_turn(
+                    session,
+                    session_id="separate" if name == "other-session" else "paged-history",
+                    principal="user:test",
+                    request_id=f"test-history-{index}",
+                    question="Read note",
+                    task_kind="lookup",
+                    target_object_ids=[],
+                    knowledge_revision=None,
+                    context_id=None,
+                    decision_ref=name,
+                    investigation_ref=None,
+                )
+
+        selects = []
+
+        def count_selects(_connection, _cursor, statement, _parameters, _context, _many):
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement.lower())
+
+        event.listen(engine.sync_engine, "before_cursor_execute", count_selects)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            path = "/api/v1/questions/sessions/paged-history"
+            owner = account_headers()
+            plain = await client.get(path, headers=owner)
+            assert plain.status_code == 200 and "decisions" not in plain.json()
+            selects.clear()
+            denied = await client.get(
+                path, headers=account_headers("other"), params={"include_decisions": True}
+            )
+            assert denied.status_code == 403
+            assert not any("from decision_results" in sql for sql in selects)
+            selects.clear()
+            result = await client.get(
+                path, headers=owner, params={"include_decisions": True, "limit": 3}
+            )
+            assert result.status_code == 200
+            page = result.json()
+            assert [row["decision_ref"] for row in page["turns"]] == ["legacy", "missing", "new"]
+            assert set(page["decisions"]) == {"legacy", "new"}
+            assert sum("from decision_results" in sql for sql in selects) == 1
+            assert sum("from case_state_events" in sql for sql in selects) == 1
+            for key, projected in page["decisions"].items():
+                single = await client.get("/api/v1/decisions/" + key, headers=owner)
+                assert single.status_code == 200 and projected == single.json()
+            previous = await client.get(
+                path,
+                headers=owner,
+                params={
+                    "include_decisions": True,
+                    "before_turn": page["next_before_turn"],
+                    "limit": 3,
+                },
+            )
+            assert set(previous.json()["decisions"]) == {"earlier"}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_question_receipt_reads_only_the_original_account_and_operation() -> None:
+    engine, factory = await _database()
+    app = create_app()
+    app.state.session_factory = factory
+
+    async def override_session() -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            yield session
+
+    async def counts() -> tuple[int, ...]:
+        async with factory() as db:
+            models = (ProductCommandRecordModel, TaskRunModel, ModelRequestModel, ModelAttemptModel)
+            values = [await db.scalar(select(func.count()).select_from(model)) for model in models]
+            return tuple(int(value or 0) for value in values)
+
+    app.dependency_overrides[database_session] = override_session
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            owner = {**account_headers("test"), "Idempotency-Key": "lost-result"}
+            result = await client.post(
+                "/api/v1/questions", headers=owner, json={"question": "?", "ui_locale": "zh"}
+            )
+            assert result.status_code == 200, result.text
+            assert result.json()["decision"] is not None
+            async with factory() as db, db.begin():
+                for operation, key, state in (
+                    ("ask_question", "in-flight", "pending"),
+                    ("ask_question", "terminated", "failed"),
+                    ("ask_question", "completed-without-payload", "completed"),
+                    ("start_investigation", "foreign-operation", "pending"),
+                ):
+                    db.add(
+                        ProductCommandRecordModel(
+                            principal_scope="user:test",
+                            operation=operation,
+                            key=key,
+                            status=state,
+                            request_digest="a" * 64,
+                            created_at=NOW,
+                        )
+                    )
+            before = await counts()
+            unreadable = await client.get(
+                "/api/v1/questions/receipt",
+                headers={**owner, "Idempotency-Key": "completed-without-payload"},
+            )
+            assert unreadable.status_code == 409
+            for _ in range(2):
+                recovered = await client.get("/api/v1/questions/receipt", headers=owner)
+                assert recovered.status_code == 200
+                assert recovered.json() == {"status": "completed", "result": result.json()}
+                assert "no-store" in recovered.headers["Cache-Control"]
+            for key, state in (("in-flight", "pending"), ("terminated", "failed")):
+                response = await client.get(
+                    "/api/v1/questions/receipt",
+                    headers={**account_headers("test"), "Idempotency-Key": key},
+                )
+                assert response.json() == {"status": state, "result": None}
+            unknown = await client.get(
+                "/api/v1/questions/receipt", headers={**owner, "Idempotency-Key": "missing"}
+            )
+            other = await client.get(
+                "/api/v1/questions/receipt",
+                headers={**account_headers("other"), "Idempotency-Key": "lost-result"},
+            )
+            different = await client.get(
+                "/api/v1/questions/receipt",
+                headers={**owner, "Idempotency-Key": "foreign-operation"},
+            )
+            assert unknown.status_code == other.status_code == different.status_code == 404
+            assert unknown.json()["detail"] == other.json()["detail"] == different.json()["detail"]
+            assert (
+                await client.get(
+                    "/api/v1/questions/receipt", headers={"Idempotency-Key": "lost-result"}
+                )
+            ).status_code == 401
+            assert (
+                await client.get("/api/v1/questions/receipt", headers=account_headers("test"))
+            ).status_code == 422
+            assert await counts() == before
     finally:
         await engine.dispose()

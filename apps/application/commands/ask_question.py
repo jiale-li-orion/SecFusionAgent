@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, JsonValue, model_validator
@@ -33,19 +34,69 @@ from apps.application.errors import (
     ResourceNotFoundError,
 )
 from apps.application.queries.decision_sources import decision_citation_sources
+from apps.application.queries.evidence import get_evidence_by_ref
 from apps.application.queries.investigations import decision_view
-from apps.application.question_facts import render_claim_fact, render_relation_fact
+from apps.application.question_conversation import ConversationContext, choose_action
+from apps.application.question_dialogue import (
+    conversational_reply,
+    dialog_language,
+    dialogue_intent,
+    previous_subject_turn,
+    recalled_web_sources,
+)
+from apps.application.question_facts import (
+    direct_field_answer,
+    direct_score_order,
+    render_claim_fact,
+    render_relation_fact,
+)
 from apps.application.question_intent import (
     QueryIntent,
+    asks_for_cvss_order,
+    asks_to_explain_previous,
+    comparison_cves,
     compile_semantic_queries,
+    general_question_guidance,
     infer_question_route,
+    is_field_comparison,
     is_general_methodology_question,
     lexical_queries,
     needs_semantic_query,
     plan_semantic_query,
-    unbound_target_message,
+    references_previous_turn,
+    requested_direct_field,
+    routing_subject,
+    ordinary_followup,
+    requests_investigation,
+)
+from apps.application.question_project_updates import (
+    ProjectRequest,
+    asks_for_project_fix,
+    bound_repository_request,
+    read_project_updates,
+    recent_project_request,
+)
+from apps.application.question_pull_request import (
+    asks_for_pull_request_brief,
+    exact_public_prs,
+    named_pr_title,
+    pull_request_brief,
 )
 from apps.application.question_sessions import QuestionSessionContext, QuestionSessionStore
+from apps.application.question_web_analysis import (
+    prior_search_snapshot,
+    review_sources,
+    wants_source_review,
+)
+from apps.application.question_web_search import (
+    SearchProgress,
+    SearchProvider,
+    SearchQuery,
+    attach_search,
+    collect_search,
+    local_search_fallback,
+    select_search_excerpts,
+)
 from apps.application.views.questions import QuestionResultView
 from apps.task_admission import create_task_contract_service
 from packages.intelligence.knowledge.read import (
@@ -62,10 +113,13 @@ from packages.intelligence.retrieval.operators import (
 from packages.intelligence.storage.knowledge_models import KnowledgeRevisionModel
 from packages.investigation.state.contracts import InvestigationState, InvestigationStateItem
 from packages.investigation.state.service import InvestigationStateService
+from packages.investigation.state.world_change import case_requires_knowledge_refresh
 from packages.investigation.storage.models import InvestigationCaseModel
 from packages.reasoning.citation import CitationSource
 from packages.reasoning.decision import (
     ConclusionType,
+    DecisionConclusion,
+    DecisionResult,
     DecisionDraft,
     DecisionReportParagraph,
     DecisionService,
@@ -81,7 +135,7 @@ from packages.runtime.retrieval import (
     RetrievalInvocationService,
     RetrievalRequestCoordinate,
 )
-from packages.shared.model_provider import ModelProvider, ModelProviderResponseError
+from packages.shared.model_provider import ModelProvider, ModelProviderMalformedOutputError, ModelProviderResponseError
 from packages.task_runtime.admission import TaskAdmissionRequest, TaskIntentParser
 from packages.task_runtime.contracts.execution import ExecutionEnvelope
 from packages.task_runtime.contracts.models import (
@@ -91,7 +145,7 @@ from packages.task_runtime.contracts.models import (
     TaskRunStatus,
 )
 from packages.task_runtime.contracts.roles import canonical_roles
-from packages.task_runtime.storage.service import create_task_run, transition_task_run
+from packages.task_runtime.storage.service import create_task_run, get_task_context, get_task_run, transition_task_run, update_task_context
 
 _QUESTION_SECOND_HOP_RELATION_TYPES = frozenset(
     {
@@ -113,6 +167,8 @@ class AskQuestionCommand(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
     session_id: str | None = None
     question: str = Field(min_length=1)
+    ui_locale: Literal["zh", "en"] | None = None
+    web_search_query: SearchQuery | None = None
     cve_id: str | None = None
     object_id: str | None = None
     task_kind: TaskKind | None = None
@@ -127,6 +183,12 @@ class AskQuestionCommand(BaseModel):
 
     @model_validator(mode="after")
     def validate_target(self) -> AskQuestionCommand:
+        if self.web_search_query and self.task_kind not in {
+            None,
+            TaskKind.RETRIEVE,
+            TaskKind.LOOKUP,
+        }:
+            raise ValueError("a web search is an interactive question")
         if self.cve_id and self.object_id:
             raise ValueError("cve_id and object_id are mutually exclusive")
         if self.task_kind is TaskKind.LOOKUP and not (
@@ -148,6 +210,7 @@ class AskQuestionCommand(BaseModel):
 
 class _QuestionContext(BaseModel):
     state: InvestigationState
+    direct_answer: DecisionDraft | None = None
     citation_sources: list[CitationSource] = Field(default_factory=list)
     case_ref: str | None = None
     investigation_state_ref: str | None = None
@@ -168,6 +231,8 @@ class AskQuestionUseCase:
         model_provider: ModelProvider | None,
         query_planner_provider: ModelProvider | None = None,
         retrieval: LexicalRetrievalOperator | None = None,
+        web_search: SearchProvider | None = None,
+        on_search_progress: SearchProgress | None = None,
         budget_governor: BudgetGovernor | None = None,
         execution_service: ExecutionRunService | None = None,
         decision_store: DecisionResultStore | None = None,
@@ -183,6 +248,8 @@ class AskQuestionUseCase:
         self._provider = model_provider
         self._query_planner_provider = query_planner_provider or model_provider
         self._retrieval = retrieval or LexicalRetrievalOperator()
+        self._web_search = web_search
+        self._on_search_progress = on_search_progress
         self._budget = budget_governor or BudgetGovernor()
         self._execution = execution_service or ExecutionRunService()
         self._decisions = decision_store or DecisionResultStore()
@@ -198,36 +265,150 @@ class AskQuestionUseCase:
         session: AsyncSession,
         command: AskQuestionCommand,
     ) -> QuestionResultView:
+        deadline_at = datetime.now(UTC) + timedelta(seconds=command.interactive_timeout_seconds)
+        digest_exclusions = {"principal", "request_id", "trace_id", "idempotency_key"}
+        key = command.idempotency_key
+        if command.ui_locale in {None, "zh"}:
+            digest_exclusions.add("ui_locale")
+        if command.web_search_query is None:
+            digest_exclusions.add("web_search_query")  # Preserve hashes created before web search.
+        elif key is None:
+            key = "web-search:" + sha256(command.request_id.encode()).hexdigest()
         record, replay = await claim_command(
             session,
             principal=command.principal,
             operation="ask_question",
-            key=command.idempotency_key,
-            digest=command_digest(command.model_dump(
-                mode="json", exclude={"principal", "request_id", "trace_id", "idempotency_key"}
-            )),
+            key=key,
+            digest=command_digest(command.model_dump(mode="json", exclude=digest_exclusions)),
         )
         if replay:
             assert record is not None and record.response_payload is not None
-            return QuestionResultView.model_validate(record.response_payload)
+            stored_result = QuestionResultView.model_validate(record.response_payload)
+            if self._on_search_progress and stored_result.decision:
+                receipt = stored_result.decision.answer.get("web_search")
+                if isinstance(receipt, dict):
+                    await self._on_search_progress(receipt)
+            return stored_result
+        if command.task_kind is None:
+            owner = await self._sessions.resolve(session, session_id=command.session_id,
+                                                 principal=command.principal, for_new_turn=True)
+            return await self._execute_conversation(session, command, owner, record, deadline_at)
+        followup = ordinary_followup(command.question)
+        if followup and command.web_search_query:
+            command = command.model_copy(update={"web_search_query": None})
         session_context = await self._sessions.resolve(
             session,
             session_id=command.session_id,
             principal=command.principal,
+            for_new_turn=True,
         )
         auto_route = command.task_kind is None
+        subject = routing_subject(command.question)
+        if auto_route and command.object_id and subject != command.question:
+            _, changed_cve = infer_question_route(subject, cve_id=None, object_id=None)
+            if changed_cve or recent_project_request(subject) or general_question_guidance(subject):
+                command = command.model_copy(update={"object_id": None, "cve_id": changed_cve})
+        exact_matches = []
+        if auto_route and not (command.object_id or command.cve_id or command.web_search_query):
+            title = named_pr_title(command.question)
+            if title:
+                exact_matches = await exact_public_prs(session, title)
+                if len(exact_matches) == 1:
+                    command = command.model_copy(update={"object_id": exact_matches[0][0]})
         explicit_target = command.cve_id is not None or command.object_id is not None
-        if command.task_kind is None:
-            task_kind, cve_id = infer_question_route(
-                command.question, cve_id=command.cve_id, object_id=command.object_id,
-                has_session_target=bool(
-                    session_context.latest_turn
-                    and (len(session_context.latest_turn.target_object_ids) == 1
-                         or session_context.latest_turn.investigation_ref)
-                ),
+        guidance = (
+            general_question_guidance(routing_subject(command.question))
+            if auto_route and not explicit_target
+            else None
+        )
+        act = (
+            dialogue_intent(command.question)
+            if auto_route and not command.web_search_query
+            else None
+        )
+        if len(exact_matches) > 1:
+            choices = " / ".join(key.removeprefix("github:").replace(":pull:", " #") for _, key in exact_matches)
+            guidance = (
+                f"Several public PRs have this exact title. Which one do you mean? {choices}"
+                if command.ui_locale == "en" else f"这些公开 PR 的标题完全相同，请选择仓库和编号：{choices}"
             )
-            command = command.model_copy(update={"task_kind": task_kind, "cve_id": cve_id})
-        assert command.task_kind is not None
+            act = "exact_title_clarification"
+        historical = None
+        if act is not None and act != "exact_title_clarification":
+            language = dialog_language(command.ui_locale, command.question, session_context)
+            guidance = conversational_reply(act, language, session_context)
+            turn = session_context.latest_turn
+            if act == "conversation_sources" and turn is not None and turn.decision_ref:
+                prior = await self._decisions.get_optional(session, turn.decision_ref)
+                if prior is not None:
+                    historical = recalled_web_sources(prior, english=language == "en")
+                    if historical:
+                        guidance = historical[0]
+        prior_receipt = None
+        if (
+            auto_route and not command.web_search_query and not explicit_target
+            and act != "conversation_sources" and wants_source_review(command.question, prior=True)
+        ):
+            prior_receipt = await prior_search_snapshot(session, session_context, self._decisions)
+        current_review = bool(command.web_search_query and wants_source_review(
+            f"{command.question} {command.web_search_query}"
+        ))
+        if current_review or prior_receipt:
+            guidance = None
+            act = None
+        focus_turn = previous_subject_turn(session_context)
+        project = (
+            await bound_repository_request(session, command.question, command.object_id)
+            if auto_route and command.object_id and not command.web_search_query
+            else None
+        )
+        if (
+            auto_route
+            and not explicit_target
+            and not command.web_search_query
+            and not prior_receipt
+        ):
+            project = recent_project_request(subject)
+            if (
+                project is None
+                and asks_for_project_fix(command.question)
+                and focus_turn
+                and focus_turn.decision_ref
+            ):
+                preceding = await self._decisions.get_optional(session, focus_turn.decision_ref)
+                details = preceding.answer_payload.get("project_updates") if preceding else None
+                if isinstance(details, dict) and isinstance(details.get("name"), str):
+                    project = ProjectRequest(
+                        names=[details["name"]],
+                        days=details.get("window_days", 30),
+                        previous_ids=details.get("record_ids", [])[:8],
+                        previous_labels=details.get("record_labels", {}),
+                        fixes=True,
+                    )
+        same_subject = bool(followup) or references_previous_turn(command.question)
+        comparison = comparison_cves(command.question) if auto_route and not explicit_target else []
+        carried_objects = (
+            focus_turn.target_object_ids if focus_turn and same_subject else []
+        )
+        if (
+            auto_route and not explicit_target and same_subject and not comparison
+            and is_field_comparison(command.question)
+            and re.search(r"这两|那两|两者|二者|both|the two", command.question, re.I)
+        ):
+            carried_objects = []
+            for previous in reversed(session_context.turns):
+                if dialogue_intent(previous.question) is not None:
+                    continue
+                if not previous.target_object_ids:
+                    break
+                carried_objects = _stable_unique([*previous.target_object_ids, *carried_objects])
+                if len(carried_objects) >= 2:
+                    break
+        compare_prior = bool(
+            auto_route and is_field_comparison(command.question)
+            and carried_objects and (comparison or len(carried_objects) > 1)
+        )
+        compare = (1 < len(comparison) <= 4) or compare_prior
         latest_investigation_turn = await self._sessions.latest_investigation_turn(
             session,
             session_id=command.session_id,
@@ -239,6 +420,45 @@ class AskQuestionUseCase:
             if latest_investigation_turn is not None
             else None,
         )
+        if command.task_kind is None:
+            task_kind, cve_id = infer_question_route(
+                command.question, cve_id=command.cve_id, object_id=command.object_id,
+                has_session_target=bool(
+                    (focus_turn and (
+                        len(focus_turn.target_object_ids) == 1 or focus_turn.investigation_ref
+                    ))
+                    or (focus_turn is None and same_subject and active_case_id)
+                ),
+            )
+            if command.web_search_query or prior_receipt or project:
+                task_kind, cve_id = TaskKind.RETRIEVE, command.cve_id
+            elif followup and len(carried_objects) == 1:
+                task_kind = TaskKind.LOOKUP
+            elif compare:
+                task_kind, cve_id = TaskKind.RETRIEVE, None
+            elif (
+                same_subject
+                and len(carried_objects) == 1
+                and task_kind is TaskKind.RETRIEVE
+                and re.fullmatch(
+                    r"(?:为什么|为何|依据呢|怎么判断的|能再解释一下吗|为什么这么说|why)[？?。]?",  # noqa: RUF001
+                    subject.strip(),
+                    re.I,
+                )
+            ):
+                task_kind = TaskKind.LOOKUP
+            command = command.model_copy(update={"task_kind": task_kind, "cve_id": cve_id})
+        assert command.task_kind is not None
+        if auto_route and command.session_id and (
+            compare or (not same_subject and subject != command.question)
+            or (command.task_kind in {TaskKind.LOOKUP, TaskKind.RETRIEVE}
+                and not same_subject and command.cve_id is None and not explicit_target)
+            or (focus_turn and latest_investigation_turn
+                and focus_turn.turn_index > latest_investigation_turn.turn_index
+                and not set(focus_turn.target_object_ids).intersection(
+                    latest_investigation_turn.target_object_ids))
+        ):
+            active_case_id = None
         if command.task_kind not in {TaskKind.LOOKUP, TaskKind.RETRIEVE}:
             if active_case_id is not None:
                 if not explicit_target and command.cve_id is not None:
@@ -259,15 +479,38 @@ class AskQuestionUseCase:
             if command.task_kind in {TaskKind.LOOKUP, TaskKind.RETRIEVE}
             and command.cve_id is None
             and command.object_id is None
+            and guidance is None
+            and command.web_search_query is None
+            and prior_receipt is None
+            and project is None
             else None
         )
+        if case_read_id and (followup or (auto_route and not requests_investigation(command.question))):
+            # Ordinary conversation reads the Case; only an investigation action may resume it.
+            command = command.model_copy(update={"task_kind": TaskKind.LOOKUP})
+        checked_case_read: tuple[int, int] | None = None
         if case_read_id is not None and command.task_kind is TaskKind.RETRIEVE:
             state = await self._investigation_state.get_state(session, case_read_id)
-            if state.last_world_revision != await _current_knowledge_revision(session):
+            revision = await _current_knowledge_revision(session)
+            checked_case_read = (state.case_revision, revision)
+            if await case_requires_knowledge_refresh(session, state, through_revision=revision):
                 return await self._accept_active_case_followup(
                     session, command, session_context, case_read_id, record,
                 )
-        command = _bind_session_target(command, session_context)
+        if (
+            guidance is None
+            and not (auto_route and case_read_id and not requests_investigation(command.question))
+            and not (followup and case_read_id)
+            and prior_receipt is None and project is None
+            and not compare
+            and (
+                not auto_route
+                or same_subject
+                or command.task_kind not in {TaskKind.LOOKUP, TaskKind.RETRIEVE}
+                or (requested_direct_field(subject) and subject == command.question)
+            )
+        ):
+            command = _bind_session_target(command, session_context)
         assert command.task_kind is not None
         next_turn_index = (
             session_context.latest_turn.turn_index + 1 if session_context.latest_turn else 1
@@ -301,37 +544,47 @@ class AskQuestionUseCase:
             )
             await session.commit()
             return result
-        if self._provider is None:
-            raise DependencyUnavailableError("model provider is not configured")
-
-        methodology_mode = (
+        previous_guidance = False
+        if (
             auto_route
-            and command.task_kind is TaskKind.RETRIEVE
+            and asks_to_explain_previous(command.question)
             and not explicit_target
-            and active_case_id is None
-            and not (
-                session_context.latest_turn
-                and session_context.latest_turn.target_object_ids
-            )
+            and not command.cve_id
+            and not carried_objects
+        ):
+            previous = focus_turn
+            if previous and previous.decision_ref:
+                prior = await self._decisions.get_optional(session, previous.decision_ref)
+                previous_guidance = (
+                    prior is not None and prior.stop_reason == "methodology_guidance"
+                )
+        methodology_mode = guidance is not None or previous_guidance or (
+            auto_route and command.task_kind is TaskKind.RETRIEVE
+            and not explicit_target and active_case_id is None
+            and not (session_context.latest_turn and session_context.latest_turn.target_object_ids)
             and is_general_methodology_question(command.question)
         )
+
+        if current_review or prior_receipt:
+            methodology_mode = False
 
         query_intent: QueryIntent | None = None
         query_intent_model_ref: str | None = None
         if (
             auto_route
             and command.task_kind is TaskKind.RETRIEVE
-            and not methodology_mode
-            and needs_semantic_query(command.question)
+            and not methodology_mode and not (compare and is_field_comparison(subject))
+            and command.web_search_query is None and prior_receipt is None and project is None
+            and self._query_planner_provider is not None
+            and not followup and needs_semantic_query(command.question)
         ):
-            assert self._query_planner_provider is not None
             try:
                 query_intent = compile_semantic_queries(await plan_semantic_query(
                     self._query_planner_provider,
                     question=command.question,
                     request_id=command.request_id,
                     session_id=session_context.session_id,
-                    timeout_seconds=command.interactive_timeout_seconds,
+                    timeout_seconds=max(0.001, (deadline_at - datetime.now(UTC)).total_seconds()),
                 ))
                 model_request_id = await session.scalar(
                     select(ModelRequestModel.model_request_id)
@@ -360,7 +613,21 @@ class AskQuestionUseCase:
                 active_case_id=case_read_id,
                 query_intent=query_intent,
                 query_intent_model_ref=query_intent_model_ref,
-                skip_retrieval=methodology_mode,
+                skip_retrieval=bool(followup) or methodology_mode or prior_receipt is not None,
+                project=project,
+                bound_pr_brief=bool(
+                    auto_route and command.task_kind is TaskKind.LOOKUP and command.object_id
+                    and not command.required_source_roles and not command.web_search_query
+                    and asks_for_pull_request_brief(command.question)
+                ),
+                comparison_cve_ids=comparison if compare else [],
+                comparison_object_ids=carried_objects[:4] if compare_prior else [],
+                direct_field=(
+                    requested_direct_field(subject)
+                    if auto_route and command.task_kind is TaskKind.LOOKUP
+                    and not command.required_source_roles else None
+                ),
+                checked_case_read=checked_case_read,
             )
         except LifecycleConflictError as exc:
             if (
@@ -373,16 +640,73 @@ class AskQuestionUseCase:
             return await self._accept_active_case_followup(
                 session, command, session_context, case_read_id, record,
             )
-        history_payload = await self._session_history_payload(session, session_context)
+        direct_answer = context.direct_answer
+        if methodology_mode and guidance is not None:
+            direct_answer = DecisionDraft(
+                case_id=context.state.case_id,
+                case_revision=context.state.case_revision,
+                answer_payload=(
+                    {"response_type": "conversation_sources", "conversation_sources": historical[1]}
+                    if historical
+                    else {"response_type": act or "methodology"}
+                ),
+                report_paragraphs=[DecisionReportParagraph(text=guidance[:2399])],
+                stop_reason=(
+                    "conversation_acknowledgement" if act in {"greeting", "social_checkin"}
+                    else act or "methodology_guidance"
+                ),
+                model_prompt_revision="product-question-help-v1",
+            )
+        if (direct_answer is None and self._provider is None and command.web_search_query is None
+            and prior_receipt is None):
+            raise DependencyUnavailableError("model provider is not configured")
+        history_payload = (
+            await self._session_history_payload(session, session_context)
+            if direct_answer is None
+            and (not auto_route or same_subject or compare or previous_guidance)
+            else []
+        )
+        search_id = None
+        if command.web_search_query and self._web_search and command.tool_calls > 0:
+            search_id = str(uuid4())
+            context.retrieval_invocation_refs.append(f"retrieval-invocation:{search_id}")
         run_id, execution_id, profile = await self._open_sync_runtime(
             session,
             command=command,
             context=context,
             session_context=session_context,
+            search_id=search_id,
+            deadline_at=deadline_at,
         )
         await session.commit()
 
+        search_receipt = None
+        analysis_result = None
+        selected_excerpts: dict[str, str] = {}
+        selection_status = "not_requested"
         try:
+            if command.web_search_query:
+                search_receipt = await collect_search(
+                    session,
+                    query=command.web_search_query,
+                    provider=self._web_search,
+                    on_progress=self._on_search_progress,
+                    invocation_id=search_id,
+                    governor=self._budget,
+                    invocations=self._retrieval_invocations,
+                    revision=context.state.last_world_revision or 0,
+                    session_id=session_context.session_id,
+                    turn_index=next_turn_index,
+                    run_id=run_id,
+                    allowed=command.tool_calls > 0,
+                    count=min(5, command.retrieval_limit),
+                    deadline_at=deadline_at,
+                )
+                if direct_answer is None and (
+                    self._provider is None
+                    or (not context.state.confirmed and not context.state.tentative)
+                ):
+                    direct_answer = local_search_fallback(context.state, search_receipt)
             runtime_metadata: dict[str, JsonValue] = {
                 "request_owner_ref": f"task-run:{run_id}",
                 "task_run_id": run_id,
@@ -395,18 +719,75 @@ class AskQuestionUseCase:
                 "product_session_id": session_context.session_id,
                 "product_turn_index": next_turn_index,
                 "model_wall_seconds": command.interactive_timeout_seconds,
+                "model_deadline_epoch": deadline_at.timestamp(),
                 "model_token_reservation": self._model_token_reservation_per_attempt,
             }
             if self._model_payload_persistence is not None:
                 runtime_metadata["model_payload_persistence"] = self._model_payload_persistence
-            proposal = await ModelDecisionPlanner(self._provider).plan(
-                context.state,
-                citation_sources=context.citation_sources,
-                session_context=history_payload,
-                runtime_metadata=runtime_metadata,
-                include_report=True,
-                methodology_mode=methodology_mode,
+            review_receipt = (
+                prior_receipt[1] if prior_receipt else search_receipt if current_review else None
             )
+            if review_receipt and review_receipt.sources:
+                local = context.direct_answer or local_search_fallback(
+                    context.state, review_receipt
+                )
+                analysis_result = await review_sources(
+                    self._provider,
+                    context.state,
+                    review_receipt,
+                    local,
+                    context.citation_sources,
+                    runtime_metadata,
+                    source_decision=prior_receipt[0] if prior_receipt else None,
+                    previous_result=prior_receipt[2] if prior_receipt else None,
+                    chinese=dialog_language(command.ui_locale, command.question, session_context)
+                    == "zh",
+                )
+                direct_answer = local
+            if (
+                search_receipt
+                and search_receipt.sources and analysis_result is None
+                and self._query_planner_provider
+                and not methodology_mode
+                and not context.state.confirmed
+                and not context.state.tentative
+            ):
+                # Accept only source spans retrieved for this turn.
+                try:
+                    selected_excerpts, selection_status = await select_search_excerpts(
+                        self._query_planner_provider,
+                        command.question,
+                        search_receipt,
+                        runtime_metadata,
+                    )
+                except Exception:
+                    selection_status = "model_failed"
+            if direct_answer is not None:
+                proposal = direct_answer
+            else:
+                assert self._provider is not None
+                try:
+                    proposal = await ModelDecisionPlanner(self._provider).plan(
+                        context.state,
+                        citation_sources=context.citation_sources,
+                        session_context=history_payload,
+                        runtime_metadata=runtime_metadata,
+                        include_report=True,
+                        methodology_mode=methodology_mode,
+                        general_answer=(
+                            not requests_investigation(command.question) or not (
+                                command.cve_id or command.object_id or len(context.state.targets) == 1
+                            )
+                        ),
+                        followup_intent=followup,
+
+                    )
+                except Exception:
+                    if search_receipt is None:
+                        raise
+                    proposal = local_search_fallback(context.state, search_receipt)
+            if search_receipt and not isinstance(proposal, DecisionDraft):
+                proposal = local_search_fallback(context.state, search_receipt)
             if isinstance(proposal, DecisionDraft):
                 try:
                     if methodology_mode and (
@@ -448,34 +829,23 @@ class AskQuestionUseCase:
                         stop_reason="evidence_validation_failed",
                         model_prompt_revision="decision-validation-fallback-v1",
                     )
+                    if search_receipt is not None:
+                        proposal = local_search_fallback(context.state, search_receipt)
                     decision = DecisionService().decide(
                         context.state, proposal, citation_sources=context.citation_sources,
+                    )
+                if analysis_result is not None:
+                    decision = analysis_result
+                elif search_receipt is not None:
+                    decision = attach_search(
+                        context.state, proposal, context.citation_sources, search_receipt,
+                        selected_excerpts, selection_status,
                     )
             else:
                 proposal = DecisionService().request_continuation(context.state, proposal)
                 if not proposal.target_objects and len(context.state.targets) == 1:
                     proposal = proposal.model_copy(
                         update={"target_objects": list(context.state.targets)}
-                    )
-                if (
-                    not proposal.target_objects
-                    and command.cve_id is None
-                    and command.object_id is None
-                ):
-                    message = unbound_target_message(
-                        command.question, ambiguous=bool(context.state.targets),
-                    )
-                    proposal = DecisionDraft(
-                        case_id=context.state.case_id,
-                        case_revision=context.state.case_revision,
-                        unknowns=[message],
-                        answer_payload={"status": "insufficient_evidence"},
-                        report_paragraphs=[DecisionReportParagraph(text=message)],
-                        stop_reason="no_bound_investigation_target",
-                        model_prompt_revision="decision-model-v4",
-                    )
-                    decision = DecisionService().decide(
-                        context.state, proposal, citation_sources=context.citation_sources,
                     )
         except Exception as exc:
             if isinstance(exc, TimeoutError):
@@ -517,51 +887,8 @@ class AskQuestionUseCase:
             raise
 
         if isinstance(proposal, DecisionDraft):
-            async with session.begin():
-                stored = await self._decisions.persist(session, decision)
-                await self._execution.finish(
-                    session,
-                    execution_id,
-                    status="completed",
-                    stop_reason=decision.stop_reason,
-                )
-                await transition_task_run(
-                    session,
-                    run_id=run_id,
-                    target=TaskRunStatus.COMPLETED,
-                    payload_ref=decision.decision_id,
-                    idempotency_key=f"question-completed:{run_id}",
-                    stream_name=self._stream_name,
-                    producer="product-question",
-                    result_ref=decision.decision_id,
-                    stop_reason=decision.stop_reason,
-                )
-                turn = await self._sessions.append_turn(
-                    session,
-                    session_id=session_context.session_id,
-                    principal=command.principal,
-                    request_id=command.request_id,
-                    question=command.question,
-                    task_kind=command.task_kind.value,
-                    target_object_ids=list(context.state.targets),
-                    knowledge_revision=context.state.last_world_revision,
-                    context_id=f"context:{run_id}",
-                    decision_ref=decision.decision_id,
-                    investigation_ref=None,
-                )
-                result = QuestionResultView(
-                    request_id=command.request_id,
-                    session_id=session_context.session_id,
-                    turn_index=turn.turn_index,
-                    mode="completed",
-                    execution_profile=profile.value,
-                    decision=decision_view(decision.model_dump(mode="json"), stored.created_at),
-                )
-                complete_command(
-                    record, f"{session_context.session_id}:{turn.turn_index}",
-                    result.model_dump(mode="json"),
-                )
-            return result
+            return await self._publish_question(session, command, session_context, context, run_id,
+                                                execution_id, profile, record, decision)
 
         continuation_target = _continuation_investigation_target(command, proposal.target_objects)
         if (
@@ -596,6 +923,10 @@ class AskQuestionUseCase:
             and bool(context.state.tentative)
             and not context.state.confirmed
         )
+        if command.session_id:
+            await self._guard_session_publication(
+                session, session_context, run_id, execution_id, record
+            )
         evidence_question = (
             command.question if verify_retrieved_question else proposal.proposition_or_question
         )
@@ -677,6 +1008,463 @@ class AskQuestionUseCase:
         await session.commit()
         return result
 
+    async def _publish_question(
+        self, session, command, session_context, context, run_id, execution_id, profile, record, decision,
+    ) -> QuestionResultView:
+        async with session.begin():
+            if command.session_id:
+                await self._guard_session_publication(
+                    session, session_context, run_id, execution_id, record
+                )
+            stored = await self._decisions.persist(session, decision)
+            await self._execution.finish(
+                session,
+                execution_id,
+                status="completed",
+                stop_reason=decision.stop_reason,
+            )
+            await transition_task_run(
+                session,
+                run_id=run_id,
+                target=TaskRunStatus.COMPLETED,
+                payload_ref=decision.decision_id,
+                idempotency_key=f"question-completed:{run_id}",
+                stream_name=self._stream_name,
+                producer="product-question",
+                result_ref=decision.decision_id,
+                stop_reason=decision.stop_reason,
+            )
+            turn = await self._sessions.append_turn(
+                session,
+                session_id=session_context.session_id,
+                principal=command.principal,
+                request_id=command.request_id,
+                question=command.question,
+                task_kind=command.task_kind.value,
+                target_object_ids=list(context.state.targets),
+                knowledge_revision=context.state.last_world_revision,
+                context_id=f"context:{run_id}",
+                decision_ref=decision.decision_id,
+                investigation_ref=None,
+            )
+            result = QuestionResultView(
+                request_id=command.request_id,
+                session_id=session_context.session_id,
+                turn_index=turn.turn_index,
+                mode="completed",
+                execution_profile=profile.value,
+                decision=decision_view(decision.model_dump(mode="json"), stored.created_at),
+            )
+            complete_command(
+                record, f"{session_context.session_id}:{turn.turn_index}",
+                result.model_dump(mode="json"),
+            )
+        return result
+
+
+    async def _execute_conversation(self, session, command, owner, record, deadline_at):
+        """Automatic conversation has one state machine. Explicit API profiles keep their contract."""
+        history = await self._session_history_payload(session, owner)
+        prior = None
+        # Traverse only previously authorized session windows, newest source receipt first.
+        for end in range(len(owner.turns), 0, -1):
+            prior = await prior_search_snapshot(session, owner.model_copy(update={"turns": owner.turns[:end]}), self._decisions)
+            if prior:
+                break
+        previous = next((t for t in reversed(owner.turns) if t.decision_ref), None)
+        last_decision = await self._decisions.get_optional(session, previous.decision_ref) if previous else None
+        prior_project = None
+        for turn in reversed(owner.turns):
+            if not turn.decision_ref:
+                continue
+            decision = last_decision if previous and previous.turn_index == turn.turn_index else await self._decisions.get_optional(session, turn.decision_ref)
+            if decision and isinstance(decision.answer_payload.get("project_updates"), dict):
+                prior_project = decision.answer_payload["project_updates"]
+                break
+        case_turn = await self._sessions.latest_investigation_turn(session,session_id=command.session_id,principal=command.principal)
+        case_id = await _active_session_investigation_case_id(session,case_turn.investigation_ref if case_turn else None)
+        case = None
+        if case_id:
+            cs = await self._investigation_state.get_state(session,case_id)
+            case = {"id":case_id,"revision":cs.case_revision,"goal":cs.goal[:320],"targets":cs.targets[:6],
+                    "open_questions":cs.open_questions[:4],"open_needs":cs.evidence_need_ids[:6]}
+        # IDs come from the user's selection or owned turns. Exact public IDs/titles can be
+        # resolved by the local reader after selection, never by granting arbitrary model IDs.
+        ids = list(dict.fromkeys([*([command.object_id] if command.object_id else []),
+            *(oid for t in reversed(owner.turns) for oid in t.target_object_ids),*((case or {}).get("targets",[]))]))[:8]
+        if command.cve_id:
+            bound = await get_vulnerability_by_cve(session,command.cve_id)
+            if bound and bound.object_id not in ids: ids.insert(0,bound.object_id)
+        objects = []
+        if ids:
+            from packages.intelligence.storage.knowledge_models import ObjectModel
+            rows = await session.execute(select(ObjectModel.object_id,ObjectModel.object_type,ObjectModel.canonical_key)
+                                         .where(ObjectModel.object_id.in_(ids),ObjectModel.superseded_revision.is_(None)))
+            objects = [{"id":i,"type":kind,"key":key,"selected":bool(i==command.object_id or (command.cve_id and key.casefold()=="cve:"+command.cve_id.casefold()))}
+                       for i,kind,key in rows]
+        revision=await _current_knowledge_revision(session)
+        initial=InvestigationState(case_id="question:"+command.request_id,case_revision=0,goal=command.question,
+                  targets=[o["id"] for o in objects if o["selected"]],last_world_revision=revision,updated_at=datetime.now(UTC))
+        local_context=_QuestionContext(state=initial,object_refs=["object:"+i for i in initial.targets])
+        command=command.model_copy(update={"task_kind":TaskKind.RETRIEVE})
+        stage_limit=min(3,max(1,command.agent_turns))
+        action_limit=min(2,command.tool_calls)
+        permit_search=bool(command.web_search_query and self._web_search and action_limit)
+        allowed=["answer"]
+        if action_limit: allowed.extend(["read_local","investigate"])
+        if action_limit and prior: allowed.append("review_sources")
+        if permit_search: allowed.append("search")
+        chat=ConversationContext(question=command.question,language=dialog_language(command.ui_locale,command.question,owner),
+            history=history,sources=prior[1] if prior else None,prior_decision=prior[0] if prior else None,
+            prior_result=prior[2] if prior else None,case=case,objects=objects,state=initial,
+            search_query=command.web_search_query if permit_search else None,allowed_tools=allowed,model_limit=stage_limit)
+        chat.used_targets=list(initial.targets);chat.object_refs=list(local_context.object_refs)
+        run_id,execution_id,profile=await self._open_sync_runtime(session,command=command,context=local_context,
+            session_context=owner,deadline_at=deadline_at,model_calls=stage_limit,tool_budget=action_limit,permit_search=permit_search)
+        await session.commit()
+        calls=0; actions=0; seen=set(); draft=None; admission=None
+        turn_index=(owner.latest_turn.turn_index+1 if owner.latest_turn else 1)
+
+        def time_left():
+            remaining=(deadline_at-datetime.now(UTC)).total_seconds()
+            if remaining <= 0: raise TimeoutError("interactive conversation deadline reached")
+            return remaining
+
+        async def model_coordinate():
+            nonlocal calls
+            time_left()
+            if calls>=stage_limit: raise TimeoutError("conversation model allowance exhausted")
+            calls+=1
+            group=f"conversation-model:{run_id}:{calls}"
+            await self._budget.reserve(session, account_id=f"budget:{run_id}",reservation_group_id=group,quantities={"agent_turns":Decimal(1)})
+            await self._budget.commit(session, account_id=f"budget:{run_id}",reservation_group_id=group,consumed={"agent_turns":Decimal(1)})
+            await session.commit()
+            return {"request_owner_ref":"task-run:"+run_id,"task_run_id":run_id,"execution_id":execution_id,
+                "budget_ref":"budget:"+run_id,"case_id":local_context.case_ref,"product_request_id":command.request_id,"product_session_id":owner.session_id,
+                "product_turn_index":turn_index,"model_token_reservation":self._model_token_reservation_per_attempt,
+                "model_wall_seconds":time_left(),**({"model_payload_persistence":self._model_payload_persistence} if self._model_payload_persistence else {})}
+
+        try:
+            if self._provider is None:
+                raise DependencyUnavailableError("model provider is not configured")
+            while calls<stage_limit:
+                try:
+                    choice=await choose_action(self._query_planner_provider or self._provider,chat,await model_coordinate(),
+                        remaining=action_limit-actions)
+                except (ValueError, ModelProviderMalformedOutputError):
+                    chat.append("answer","unavailable","动作未通过结构校验，保留已有对话与材料。" if chat.language=="zh" else "The proposed action failed validation; the available observations are retained.")
+                    break
+                chat.append(choice.action,"selected", choice.notice or self._conversation_note(choice.action,chat.language))
+                if choice.action=="answer":
+                    draft=chat.immediate(choice)
+                    if draft is None:
+                        chat.append("answer","unavailable","答复尚缺有效引用。" if chat.language=="zh" else "The proposed reply did not bind its sources.")
+                    break
+                fingerprint=(choice.action,choice.local_read,choice.query.strip(),tuple(choice.target_ids),tuple(choice.cve_ids))
+                if choice.action not in allowed or actions>=action_limit or fingerprint in seen or (choice.action=="search" and chat.current_receipt is not None):
+                    chat.append(choice.action,"unavailable","此动作不在本轮授权或剩余额度内，已有材料保留。" if chat.language=="zh" else "This action is outside the turn's remaining permissions or budget.")
+                    break
+                time_left();actions+=1;seen.add(fingerprint)
+                selectable={o["id"] for o in objects}|set(chat.used_targets)
+                if not set(choice.target_ids)<=selectable:
+                    chat.append(choice.action,"unavailable","所选对象不在本人的本轮上下文。" if chat.language=="zh" else "The selected object is outside this conversation's authorized context.")
+                    break
+                if choice.action=="investigate":
+                    quote=choice.authorization_quote.strip()
+                    if len(quote)<2 or quote not in command.question or not (choice.target_ids or case_id):
+                        chat.append("investigate","unavailable","缺少本轮明确调查请求或已绑定对象。" if chat.language=="zh" else "A new investigation needs a current authorization and a bound target.")
+                        break
+                    admission=choice
+                    break
+                try:
+                    new=await self._conversation_tool(session,command,owner,chat,choice,run_id,turn_index,deadline_at,actions,prior_project)
+                except (ResourceNotFoundError,LifecycleConflictError,ValueError) as exc:
+                    await session.rollback()
+                    chat.append(choice.action,"unavailable",str(exc)[:180])
+                    break
+                await self._conversation_checkpoint(session,run_id,chat)
+                if not new or not choice.another_observation_needed or actions>=action_limit or calls>=stage_limit-1:
+                    break
+            if admission is not None:
+                return await self._conversation_admit(session,command,owner,record,chat,admission,run_id,execution_id,case_id)
+            if draft is None:
+                if calls<stage_limit and (deadline_at-datetime.now(UTC)).total_seconds()>0:
+                    try:
+                        draft=await ModelDecisionPlanner(self._provider).plan(chat.state,citation_sources=list(chat.citations.values()),
+                            session_context=chat.history,runtime_metadata=await model_coordinate(),include_report=True,
+                            general_answer=True,conversation_context=chat.data(remaining_actions=0))
+                    except (TimeoutError,ModelProviderMalformedOutputError):
+                        if not chat.paragraphs and not chat.observations: raise
+                        draft=chat.retained("partial_evidence")
+                else:
+                    draft=chat.retained("partial_evidence")
+            if not isinstance(draft,DecisionDraft):
+                raise DecisionValidationError("a conversation requires a final answer")
+            try:
+                # Check before publishing a final step, so a rejected draft cannot appear as a fact.
+                DecisionService().decide(chat.state,draft,citation_sources=list(chat.citations.values()))
+            except ValueError:
+                chat.append("answer","unavailable","引用校验保留了可核实的观察。" if chat.language=="zh" else "Only verified observations were retained after citation validation.")
+                draft=chat.retained("partial_evidence")
+            chat.append("answer","final",(draft.report_paragraphs[0].text if draft.report_paragraphs else
+                         "已作答。" if chat.language=="zh" else "Answer delivered."),[ref for c in draft.conclusions for ref in c.evidence_refs])
+            decision=DecisionService().decide(chat.state,chat.bind_answer(draft),citation_sources=list(chat.citations.values()))
+            local_context.state=chat.state
+            await self._conversation_checkpoint(session,run_id,chat)
+            return await self._publish_question(session,command,owner,local_context,run_id,execution_id,profile,record,decision)
+        except Exception as exc:
+            if session.in_transaction(): await session.rollback()
+            reason=("question_deadline_exceeded" if isinstance(exc,TimeoutError) else
+                    "question_model_payment_required" if isinstance(exc,ModelProviderResponseError) and exc.status_code==402
+                    else "question_decision_rejected" if isinstance(exc,DecisionValidationError) else "question_reasoning_failed")
+            async with session.begin():
+                run=await get_task_run(session,run_id)
+                if run.status is TaskRunStatus.RUNNING:
+                    await self._execution.finish(session,execution_id,status="failed",stop_reason=reason)
+                    await transition_task_run(session,run_id=run_id,target=TaskRunStatus.FAILED,payload_ref=f"task-run:{run_id}",
+                        idempotency_key=f"question-failed:{run_id}",stream_name=self._stream_name,producer="product-question",stop_reason=reason)
+                    if record is not None: record.status,record.response_ref="failed","task-run:"+run_id
+            if isinstance(exc,TimeoutError):
+                raise DeadlineExceededError("question reasoning exceeded the interactive time limit",context={"run_id":run_id,"timeout_seconds":command.interactive_timeout_seconds}) from exc
+            raise
+
+
+    async def _conversation_admit(
+        self, session, command, owner, record, chat, admission, run_id, execution_id, case_id,
+    ):
+        """Publish the owned investigation and the preceding visible work atomically."""
+        if session.in_transaction():
+            await session.commit()
+        selected = list(dict.fromkeys(admission.target_ids))
+        async with session.begin():
+            if command.session_id:
+                await self._guard_session_publication(
+                    session, owner, run_id, execution_id, record,
+                )
+            if case_id:
+                current = await self._investigation_state.get_state(session, case_id)
+                if selected and not set(selected).issubset(current.targets):
+                    raise LifecycleConflictError("the investigation selection differs from its case")
+                investigation = await self._continue_investigation(
+                    session, command, case_id=case_id,
+                    purpose="interactive_conversation_investigation",
+                )
+            else:
+                if not selected:
+                    raise LifecycleConflictError("an investigation needs a selected target")
+                investigation = await self._start_investigation(
+                    session, command, command.question,
+                    purpose="interactive_conversation_investigation",
+                    target_object_ids=selected,
+                )
+            chat.append(
+                "investigate", "observed",
+                "调查已受理，已有发现与来源随本回合保留。"
+                if chat.language == "zh" else "The investigation was accepted; preceding findings remain saved.",
+            )
+            proposal = chat.retained("investigation_accepted")
+            proposal = proposal.model_copy(update={
+                "answer_payload": {
+                    **proposal.answer_payload, "investigation_ref": "case:" + investigation.case_id,
+                },
+            })
+            decision = DecisionService().decide(
+                chat.state, chat.bind_answer(proposal),
+                citation_sources=list(chat.citations.values()),
+            )
+            saved = await self._decisions.persist(session, decision)
+            await self._execution.finish(
+                session, execution_id, status="completed",
+                stop_reason="escalated_to_investigation",
+            )
+            await transition_task_run(
+                session, run_id=run_id, target=TaskRunStatus.COMPLETED,
+                payload_ref="case:" + investigation.case_id,
+                idempotency_key="question-escalated:" + run_id,
+                stream_name=self._stream_name, producer="product-question",
+                result_ref=saved.decision_id, stop_reason="escalated_to_investigation",
+            )
+            turn = await self._sessions.append_turn(
+                session, session_id=owner.session_id, principal=command.principal,
+                request_id=command.request_id, question=command.question,
+                task_kind=command.task_kind.value,
+                target_object_ids=list(investigation.target_object_ids),
+                knowledge_revision=chat.state.last_world_revision,
+                context_id="context:" + run_id, decision_ref=saved.decision_id,
+                investigation_ref="case:" + investigation.case_id,
+            )
+            result = QuestionResultView(
+                request_id=command.request_id, session_id=owner.session_id,
+                turn_index=turn.turn_index, mode="accepted",
+                execution_profile=investigation.execution_profile or "INVESTIGATE",
+                investigation=investigation,
+            )
+            complete_command(
+                record, f"{owner.session_id}:{turn.turn_index}",
+                result.model_dump(mode="json"),
+            )
+        return result
+
+    @staticmethod
+    def _conversation_note(action, language):
+        notes={
+            "answer":("直接回答当前问题。","Answer the current question."),
+            "read_local":("核对已留存的本地记录。","Read the scoped local records."),
+            "review_sources":("回看本会话已保存的来源。","Review the sources already saved in this conversation."),
+            "search":("检索用户已授权的公开来源。","Search the authorized public sources."),
+            "investigate":("受理明确提出的调查。","Admit the requested investigation."),
+        }
+        return notes[action][language!="zh"]
+
+    async def _conversation_checkpoint(self, session, run_id, chat):
+        manifest=await get_task_context(session,run_id)
+        next_manifest=manifest.model_copy(update={
+            "context_revision":manifest.context_revision+1,"object_refs":list(dict.fromkeys([*manifest.object_refs,*chat.object_refs])),
+            "relation_refs":list(dict.fromkeys([*manifest.relation_refs,*chat.relation_refs])),
+            "evidence_refs":list(dict.fromkeys([*manifest.evidence_refs,*chat.citations])),
+            "retrieval_invocation_refs":list(dict.fromkeys([*manifest.retrieval_invocation_refs,*chat.retrieval_refs])),
+            "query_intent":{**(manifest.query_intent or {}),"conversation_steps":[s.model_dump(mode="json",exclude_none=True) for s in chat.steps],
+                            "conversation_observations":chat.observations,
+                            **({"web_search_receipt":chat.current_receipt.model_dump(mode="json",exclude_none=True)}
+                               if chat.current_receipt is not None else {})},
+        })
+        await update_task_context(session,run_id=run_id,manifest=next_manifest,stream_name=self._stream_name,producer="product-conversation")
+        await session.commit()
+
+    async def _conversation_tool(self, session, command, owner, chat, choice, run_id, turn_index,
+                                 deadline_at, ordinal, prior_project):
+        budget_id="budget:"+run_id
+        if choice.action=="search":
+            if not chat.search_query or self._web_search is None or chat.current_receipt is not None:
+                raise ValueError("public search was not authorized for this turn")
+            search_id=str(uuid4())
+            await self._budget.reserve(session,account_id=budget_id,reservation_group_id="web-search:"+search_id,
+                                       quantities={"tool_calls":Decimal(1)})
+            await session.commit()
+            receipt=await collect_search(session,query=chat.search_query,provider=self._web_search,on_progress=self._on_search_progress,
+                invocation_id=search_id,governor=self._budget,invocations=self._retrieval_invocations,
+                revision=chat.state.last_world_revision or 0,session_id=owner.session_id,turn_index=turn_index,
+                run_id=run_id,allowed=True,count=min(5,command.retrieval_limit),deadline_at=deadline_at)
+            chat.retrieval_refs.append("retrieval-invocation:"+search_id)
+            got=chat.add_sources(receipt,origin=None)
+            note=(f"本轮公开检索返回 {receipt.source_count} 份来源。" if chat.language=="zh" else f"Public search returned {receipt.source_count} sources.")
+            if receipt.error_code:
+                note=(f"公开检索未能取得材料（{receipt.error_code}）。" if chat.language=="zh" else f"Search did not deliver material ({receipt.error_code}).")
+                chat.unknowns.append(note)
+            chat.append("search","observed" if got else "unavailable",note,[s.evidence_ref for s in receipt.sources])
+            return got
+        group=f"conversation-local:{run_id}:{ordinal}"
+        await self._budget.reserve(session,account_id=budget_id,reservation_group_id=group,quantities={"tool_calls":Decimal(1)})
+        await session.commit()
+        charged=0
+        try:
+            if choice.action=="review_sources":
+                receipt=chat.current_receipt or chat.previous_receipt
+                if receipt is None:
+                    raise ValueError("this account's conversation has no saved source receipt")
+                origin=None if chat.current_receipt is not None else chat.previous_origin
+                charged=1
+                progress=chat.add_sources(receipt,origin=origin)
+                note=(f"已核对原有的 {receipt.source_count} 份来源。" if chat.language=="zh" else f"Reviewed {receipt.source_count} previously obtained sources.")
+                chat.append("review_sources","observed" if progress else "unavailable",note,[s.evidence_ref for s in receipt.sources],origin)
+                return progress
+            # The selector supplies a typed read and arguments. It cannot grant access to any
+            # object id other than a selected, previously owned or independently resolved public ID.
+            if choice.action!="read_local":
+                raise ValueError("action is not a registered local reader")
+            charged=1
+            selected=choice.target_ids or [o["id"] for o in chat.objects if o["selected"]]
+            refs=[*selected];unique_cve=[]
+            subjects=" ".join([command.question,*(str(t.get("user_input","")) for t in chat.history),
+                              *(str(o["key"]) for o in chat.objects),
+                              *(s.title for s in (chat.previous_receipt.sources if chat.previous_receipt else []))]).casefold()
+            for value in choice.cve_ids:
+                identifier=value.strip().upper()
+                if not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}",identifier) or identifier.casefold() not in subjects:
+                    raise ValueError("the requested public identifier is outside this conversation")
+                unique_cve.append(identifier)
+            local_view=choice.local_read; term=choice.query.strip()
+            project=None; case_id=None
+            scoped=command.model_copy(update={"object_id":None,"cve_id":None,"web_search_query":None,
+                                               "task_kind":TaskKind.LOOKUP,"question":command.question})
+            if local_view=="case":
+                if not chat.case: raise ValueError("this conversation has no readable active case")
+                case_id=chat.case["id"]
+            elif local_view=="pr_title":
+                if not term or term.casefold() not in subjects:
+                    raise ValueError("an exact PR title must come from the conversation")
+                matches=await exact_public_prs(session,term)
+                if len(matches)!=1: raise ValueError("the supplied title does not identify one public pull request")
+                refs=[matches[0][0]]
+            elif local_view in {"project_records","project_fixes"}:
+                bound=next((o["key"].removeprefix("github:") for o in chat.objects if o["id"] in refs and o["type"]=="Repo"),None)
+                remembered=prior_project if isinstance(prior_project,dict) else {}
+                name=(bound or term or (remembered.get("name") if local_view=="project_fixes" else "") or "").strip()
+                if not name or (not bound and name.casefold() not in subjects and name!=remembered.get("name")):
+                    raise ValueError("the software identity is outside this conversation")
+                same=name.casefold()==str(remembered.get("name","")).casefold()
+                project=ProjectRequest(names=[name.casefold()],days=choice.days,fixes=local_view=="project_fixes",
+                    previous_ids=remembered.get("record_ids",[])[:8] if same else [],previous_labels=remembered.get("record_labels",{}) if same else {})
+            elif local_view=="documents":
+                if not refs:
+                    scoped=scoped.model_copy(update={"task_kind":TaskKind.RETRIEVE,"question":term or command.question})
+            if len(unique_cve)==1 and not refs:
+                scoped=scoped.model_copy(update={"cve_id":unique_cve[0]})
+            elif refs:
+                scoped=scoped.model_copy(update={"object_id":refs[0]})
+            if not (case_id or project or refs or unique_cve or local_view=="documents"):
+                raise ValueError("no authorized object was supplied for the local read")
+            comparison=local_view=="compare_cvss"
+            observed=await self._load_context(session,scoped,session_context=owner,turn_index=turn_index,
+                active_case_id=case_id,skip_retrieval=scoped.task_kind is not TaskKind.RETRIEVE,project=project,
+                bound_pr_brief=local_view in {"object","pr_title"},direct_field=local_view if local_view in {"cvss_score","cvss_severity","cvss_vector"} else None,
+                comparison_cve_ids=unique_cve if comparison else [],comparison_object_ids=refs if comparison else [])
+            if local_view == "documents":
+                approved = {}
+                permitted_targets = set()
+                for source in observed.citation_sources:
+                    if not source.evidence_ref.startswith("document-chunk:"):
+                        continue
+                    public = await get_evidence_by_ref(session, source.evidence_ref)
+                    if public is None or public.target.target_kind != "document_chunk":
+                        continue
+                    subject_id = public.target.detail.get("subject_id")
+                    if not isinstance(subject_id, str) or (refs and subject_id not in refs):
+                        continue
+                    approved[source.evidence_ref] = CitationSource(
+                        evidence_ref=source.evidence_ref, source_ref=public.observation.canonical_url
+                        or f"source:{public.source.source_id}", locator=public.locator,
+                    )
+                    permitted_targets.add(subject_id)
+                observed.state = observed.state.model_copy(update={
+                    "confirmed": [],
+                    "tentative": [item for item in observed.state.tentative
+                                  if item.evidence_refs and set(item.evidence_refs) <= approved.keys()],
+                    "targets": sorted(permitted_targets),
+                })
+                observed.citation_sources = list(approved.values())
+                observed.evidence_refs = list(approved)
+                observed.object_refs = ["object:" + value for value in sorted(permitted_targets)]
+                observed.relation_refs = []
+                observed.direct_answer = None
+            progress=chat.add_local(observed)
+            if observed.direct_answer and observed.direct_answer.report_paragraphs:
+                note=observed.direct_answer.report_paragraphs[0].text
+            elif observed.state.confirmed:
+                note=observed.state.confirmed[0].proposition
+            else:
+                note=("本地读取返回 "+str(len(observed.state.tentative))+" 条待核对材料。" if chat.language=="zh"
+                      else f"The local read returned {len(observed.state.tentative)} candidate passages.")
+            chat.append("read_local","observed" if progress else "unavailable",note,[s.evidence_ref for s in observed.citation_sources])
+            return progress
+        except Exception:
+            if session.in_transaction(): await session.rollback()
+            raise
+        finally:
+            await self._budget.commit(session,account_id=budget_id,reservation_group_id=group,consumed={"tool_calls":Decimal(charged)})
+            await session.commit()
+
+
     async def _accept_active_case_followup(
         self,
         session: AsyncSession,
@@ -724,6 +1512,11 @@ class AskQuestionUseCase:
         command: AskQuestionCommand,
         context: _QuestionContext,
         session_context: QuestionSessionContext,
+        deadline_at: datetime,
+        search_id: str | None = None,
+        model_calls: int = 1,
+        tool_budget: int | None = None,
+        permit_search: bool = False,
     ) -> tuple[str, str, ExecutionProfile]:
         policy = load_runtime_policy(self._policy_path)
         intent = TaskIntentParser().parse(
@@ -802,15 +1595,20 @@ class AskQuestionUseCase:
             limits=BudgetLimits(
                 quantities={
                     "wall_seconds": Decimal(command.interactive_timeout_seconds),
-                    "agent_turns": Decimal(1),
-                    "tool_calls": Decimal(0),
+                    "agent_turns": Decimal(model_calls),
+                    "tool_calls": Decimal(tool_budget if tool_budget is not None else int(bool(search_id))),
                     "model_tokens": Decimal(
-                        self._model_token_reservation_per_attempt * self._model_max_attempts
+                        self._model_token_reservation_per_attempt * (self._model_max_attempts + model_calls - 1)
                     ),
                     "retries": Decimal(max(0, self._model_max_attempts - 1)),
                 }
             ),
         )
+        if search_id:
+            await self._budget.reserve(
+                session, account_id=budget_ref, reservation_group_id=f"web-search:{search_id}",
+                quantities={"tool_calls": Decimal(1)},
+            )
         await self._execution.create(
             session,
             ExecutionEnvelope(
@@ -820,13 +1618,12 @@ class AskQuestionUseCase:
                 role_revision="DecisionRole@1",
                 context_manifest_revision=1,
                 execution_profile=profile,
-                capability_scope=[],
-                deadline_at=datetime.now(UTC)
-                + timedelta(seconds=command.interactive_timeout_seconds),
+                capability_scope=(["web_search"] if permit_search else []),
+                deadline_at=deadline_at,
                 budget_ref=budget_ref,
                 policy_revision=policy.policy_revision,
                 identity_scope=["public"],
-                network_policy="local-only",
+                network_policy="registered-public-search-only" if permit_search else "local-only",
                 side_effect_policy="read-only",
                 sandbox_profile_revision="none@1",
                 trace_context={
@@ -858,6 +1655,27 @@ class AskQuestionUseCase:
         await self._execution.start(session, execution_id)
         return run_id, execution_id, profile
 
+    async def _guard_session_publication(
+        self, session: AsyncSession, context: QuestionSessionContext, run_id: str,
+        execution_id: str, record: ProductCommandRecordModel | None,
+    ) -> None:
+        if await self._sessions.current_head_matches(session, context):
+            return
+        reason = "conversation_head_changed"
+        await self._execution.finish(session, execution_id, status="blocked", stop_reason=reason)
+        await transition_task_run(
+            session, run_id=run_id, target=TaskRunStatus.BLOCKED, payload_ref=f"task-run:{run_id}",
+            idempotency_key=f"question-superseded:{run_id}", stream_name=self._stream_name,
+            producer="product-question", stop_reason=reason,
+        )
+        if record is not None:
+            record.status, record.response_ref = "failed", f"task-run:{run_id}"
+        await session.commit()
+        raise LifecycleConflictError(
+            "another turn was published before this answer",
+            context={"session_id": context.session_id},
+        )
+
     async def _session_history_payload(
         self,
         session: AsyncSession,
@@ -867,26 +1685,50 @@ class AskQuestionUseCase:
         for turn in context.turns:
             item: dict[str, JsonValue] = {
                 "turn_index": turn.turn_index,
-                "user_input": turn.question,
+                "user_input": turn.question[:1200],
                 "target_object_ids": cast(JsonValue, list(turn.target_object_ids)),
                 "knowledge_revision": turn.knowledge_revision,
             }
             if turn.decision_ref is not None:
                 decision = await self._decisions.get_optional(session, turn.decision_ref)
-                item["outcome"] = cast(
-                    JsonValue,
-                    {
-                        "kind": "decision",
-                        "decision_ref": turn.decision_ref,
-                        "answer": decision.answer_payload if decision is not None else {},
-                        "conclusions": (
-                            [conclusion.statement for conclusion in decision.conclusions]
-                            if decision is not None
-                            else []
-                        ),
-                    },
+                if decision is not None and decision.stop_reason == "no_bound_investigation_target":
+                    # Retain the real question, not the archived non-answer, as the follow-up topic.
+                    item["assistant_text"] = (
+                        "该轮没有形成有效答复。" if any("\u4e00" <= ch <= "\u9fff" for ch in turn.question)
+                        else "No effective answer was delivered on that turn."
+                    )
+                    item["outcome"] = {"kind": "unanswered", "decision_ref": turn.decision_ref}
+                    payload.append(item)
+                    continue
+                if decision is not None:
+                    paragraphs = [paragraph.text for paragraph in decision.report_paragraphs]
+                    text = "\n".join(
+                        paragraphs or [entry.statement for entry in decision.conclusions]
+                    )
+                    if not text and decision.report_summary is not None:
+                        text = decision.report_summary.text
+                    if not text and decision.answer_payload:
+                        text = json.dumps(decision.answer_payload, ensure_ascii=False)
+                    if text:
+                        item["assistant_text"] = text[:1800]
+                answer = decision.answer_payload if decision is not None else {}
+                compact_answer = (
+                    answer if len(json.dumps(answer, ensure_ascii=False)) <= 512 else {}
                 )
+                item["outcome"] = cast(JsonValue, {
+                    "kind": "decision", "decision_ref": turn.decision_ref, "answer": compact_answer,
+                    "stop_reason": decision.stop_reason if decision else None,
+                    "unknowns": [gap[:260] for gap in decision.unknowns[:4]] if decision else [],
+                    "cited_sources": [
+                        {"ref": citation.evidence_ref, "source": citation.source_ref}
+                        for citation in decision.citations[:5]
+                    ] if decision else [],
+                })
             elif turn.investigation_ref is not None:
+                item["assistant_text"] = (
+                    "该轮已受理调查。" if any("\u4e00" <= ch <= "\u9fff" for ch in turn.question)
+                    else "An investigation was accepted for that turn."
+                )
                 item["outcome"] = cast(
                     JsonValue,
                     {
@@ -908,7 +1750,48 @@ class AskQuestionUseCase:
         query_intent: QueryIntent | None = None,
         query_intent_model_ref: str | None = None,
         skip_retrieval: bool = False,
+        direct_field: str | None = None,
+        project: ProjectRequest | None = None,
+        bound_pr_brief: bool = False,
+        comparison_cve_ids: list[str] | None = None,
+        comparison_object_ids: list[str] | None = None,
+        checked_case_read: tuple[int, int] | None = None,
     ) -> _QuestionContext:
+        if project is not None:
+            revision = await _current_knowledge_revision(session)
+            scoped = await read_project_updates(
+                session,
+                project,
+                question=command.question,
+                request_id=command.request_id,
+                revision=revision,
+                chinese=dialog_language(command.ui_locale, command.question, session_context)
+                == "zh",
+            )
+            refs = [item.evidence_ref for item in scoped.citations]
+            invocation = await self._retrieval_invocations.record(
+                session,
+                request_owner_ref=f"product-request:{command.request_id}",
+                product_session_id=session_context.session_id,
+                product_turn_index=turn_index,
+                request=RetrievalRequestCoordinate(
+                    operator="project_issue_records",
+                    operator_revision="canonical-project-records-v1",
+                    query_digest=sha256(project.model_dump_json().encode()).hexdigest(),
+                    knowledge_revision=revision,
+                    limit=5,
+                ),
+                result_refs=refs,
+                disposition=RetrievalDisposition.EXECUTED,
+            )
+            return _QuestionContext(
+                state=scoped.state,
+                direct_answer=scoped.draft,
+                citation_sources=scoped.citations,
+                object_refs=scoped.object_refs,
+                evidence_refs=refs,
+                retrieval_invocation_refs=[invocation.ref],
+            )
         if active_case_id is not None:
             return await self._load_active_case_context(
                 session,
@@ -916,10 +1799,28 @@ class AskQuestionUseCase:
                 session_context=session_context,
                 turn_index=turn_index,
                 case_id=active_case_id,
+                checked_case_read=checked_case_read,
                 query_intent=query_intent,
                 query_intent_model_ref=query_intent_model_ref,
             )
         view = await _resolve_optional_target(session, command)
+        views = {view.object_id: view} if view else {}
+        comparison_complete = bool(comparison_cve_ids or comparison_object_ids)
+        for identifier in comparison_cve_ids or []:
+            candidate = await get_vulnerability_by_cve(session, identifier)
+            if candidate is None:
+                comparison_complete = False
+            else:
+                views[candidate.object_id] = candidate
+        for object_id in comparison_object_ids or []:
+            if object_id not in views:
+                candidate = await get_object_by_id(session, object_id)
+                if candidate is None:
+                    comparison_complete = False
+                else:
+                    views[object_id] = candidate
+        if comparison_complete and len(views) > 1 and is_field_comparison(command.question):
+            skip_retrieval = True
         revision = int(await session.scalar(select(func.max(KnowledgeRevisionModel.revision))) or 0)
         confirmed: list[InvestigationStateItem] = []
         tentative: list[InvestigationStateItem] = []
@@ -930,7 +1831,7 @@ class AskQuestionUseCase:
         retrieval_invocation_refs: list[str] = []
         targets: list[str] = []
 
-        if view is not None:
+        for view in views.values():
             targets.append(view.object_id)
             object_refs.append(f"object:{view.object_id}")
             development_target_ids: list[str] = []
@@ -1074,8 +1975,30 @@ class AskQuestionUseCase:
             last_world_revision=revision,
             updated_at=now,
         )
+        pr_draft = None
+        if bound_pr_brief and view and view.object_type == "PullRequest":
+            pr_draft = await pull_request_brief(
+                session,
+                state,
+                view,
+                citations,
+                chinese=dialog_language(command.ui_locale, command.question, session_context)
+                == "zh",
+            )
+            if pr_draft:
+                for conclusion in pr_draft.conclusions:
+                    evidence_refs.extend(conclusion.evidence_refs)
         return _QuestionContext(
             state=state,
+            direct_answer=pr_draft or (
+                direct_field_answer(state, view, direct_field)
+                if direct_field and view
+                else direct_score_order(state, list(views.values()))
+                if comparison_complete
+                and not command.required_source_roles
+                and asks_for_cvss_order(command.question)
+                else None
+            ),
             citation_sources=list(citations.values()),
             object_refs=_stable_unique(object_refs),
             relation_refs=_stable_unique(relation_refs),
@@ -1093,12 +2016,19 @@ class AskQuestionUseCase:
         session_context: QuestionSessionContext,
         turn_index: int,
         case_id: str,
+        checked_case_read: tuple[int, int] | None = None,
         query_intent: QueryIntent | None = None,
         query_intent_model_ref: str | None = None,
     ) -> _QuestionContext:
         state = await self._investigation_state.get_state(session, case_id)
         current_revision = await _current_knowledge_revision(session)
-        if command.task_kind is TaskKind.RETRIEVE and state.last_world_revision != current_revision:
+        if (
+            command.task_kind is TaskKind.RETRIEVE
+            and checked_case_read != (state.case_revision, current_revision)
+            and await case_requires_knowledge_refresh(
+                session, state, through_revision=current_revision
+            )
+        ):
             raise LifecycleConflictError(
                 "active investigation state must be refreshed before retrieval follow-up",
                 context={
@@ -1123,6 +2053,10 @@ class AskQuestionUseCase:
         object_refs = _stable_unique([f"object:{item}" for item in state.targets])
         retrieval_invocation_refs: list[str] = []
         question_state = _question_state_projection(state, goal=command.question)
+        if command.task_kind is TaskKind.RETRIEVE:
+            question_state = question_state.model_copy(
+                update={"last_world_revision": current_revision}
+            )
 
         if command.task_kind is TaskKind.RETRIEVE:
             candidates, invocation_refs = await self._retrieve_candidates(
@@ -1650,7 +2584,7 @@ def _bind_session_target(
 ) -> AskQuestionCommand:
     if command.cve_id is not None or command.object_id is not None:
         return command
-    latest = context.latest_turn
+    latest = previous_subject_turn(context)
     if latest is None:
         return command
     targets = _stable_unique(latest.target_object_ids)

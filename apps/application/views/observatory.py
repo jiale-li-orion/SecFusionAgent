@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -103,3 +104,40 @@ class CompetitionProofView(BaseModel):
     headline_metrics: list[ProofMetricView] = Field(default_factory=list)
     target_checks: list[ProofTargetView] = Field(default_factory=list)
     runs: list[ProofRunSummaryView] = Field(default_factory=list)
+
+
+ObservationWindow = Literal["1h", "6h", "24h", "168h"]
+
+
+class ModelPurposeUsageView(BaseModel):
+    purpose: str
+    attempts: int
+    retries: int
+    metered_attempts: int
+    cache_metered_attempts: int
+    input_tokens: int | None
+    output_tokens: int | None
+    cached_input_tokens: int | None
+    p95_latency_ms: int | None
+    latency_samples: int
+    cost_receipts: int
+
+
+class AccountTaskActivityView(BaseModel):
+    delivered_answers: int
+    runs_by_status: dict[str, int]
+    budget_stops: int
+    deadline_stops: int
+    capability_calls: int
+    model_by_purpose: list[ModelPurposeUsageView]
+
+
+class ObservatoryActivityView(BaseModel):
+    window: ObservationWindow
+    starts_at: datetime
+    ends_at: datetime
+    public_evidence_artifacts: int
+    outbox_deliveries: int
+    task_event_deliveries: int
+    public_acquisitions_by_status: dict[str, int]
+    account: AccountTaskActivityView | None

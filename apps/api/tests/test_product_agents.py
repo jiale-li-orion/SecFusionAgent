@@ -570,3 +570,46 @@ async def test_product_agent_proof_uses_agent_runtime_controlled_benchmark() -> 
     )
     assert len(delegated["task_run_ids"]) == 2
     assert delegated["metrics"]["agent.delegation_precision"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_task_model_attempt_exposes_only_allowlisted_failure_codes() -> None:
+    engine, factory = await _database()
+    await seed_test_accounts(factory)
+    app = create_app()
+
+    async def override_session() -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[database_session] = override_session
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test", headers=account_headers()
+        ) as client:
+            for raw, public in (
+                ("invalid_json", "invalid_json"),
+                ("schema_validation_failed", "invalid_output"),
+                ("timeout_before_response", "timeout"),
+                ("private-provider-error-never-return", "other"),
+            ):
+                async with factory() as session, session.begin():
+                    attempt = await session.get(ModelAttemptModel, "model-attempt-1")
+                    assert attempt is not None
+                    attempt.failure_class = raw
+                response = await client.get("/api/v1/tasks/task-run-1")
+                assert response.status_code == 200
+                by_id = {
+                    item["model_attempt_id"]: item for item in response.json()["model_attempts"]
+                }
+                assert by_id["model-attempt-1"]["failure_code"] == public
+                assert by_id["model-attempt-2"]["failure_code"] is None
+                assert "private-provider-error-never-return" not in response.text
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as public_client:
+            response = await public_client.get("/api/v1/tasks/task-run-1")
+            assert response.status_code in (401, 403, 404)
+            assert "model_attempts" not in response.text
+    finally:
+        await engine.dispose()

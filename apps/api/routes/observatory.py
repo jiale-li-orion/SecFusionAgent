@@ -7,16 +7,20 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import func, select
 
 from apps.api.dependencies import SessionDep
+from apps.application.authentication import resolve_authenticated_account
+from apps.application.queries.observatory import observatory_activity
 from apps.application.queries.system import get_delivery_backlogs
 from apps.application.queries.worker_probe import worker_probe
 from apps.application.views.observatory import (
     CompetitionProofView,
+    ObservationWindow,
+    ObservatoryActivityView,
     ProofCaseRunView,
     ProofDeploymentRevisionView,
     ProofMetricObservationView,
@@ -99,6 +103,18 @@ async def _task_stream_pending(
         value = pending.get("pending")
         return int(value) if value is not None else None
     return None
+
+
+@router.get("/activity", response_model=ObservatoryActivityView)
+async def activity(
+    request: Request, response: Response, session: SessionDep, window: ObservationWindow = "24h"
+) -> ObservatoryActivityView:
+    account = await resolve_authenticated_account(request, session)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Vary"] = "Cookie"
+    return await observatory_activity(
+        session, window=window, end=_utc_now(), principal=account.principal if account else None
+    )
 
 
 @router.get("/system", response_model=SystemOverviewView)

@@ -3,6 +3,99 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from packages.intelligence.knowledge.read import KnowledgeObjectView
+from packages.investigation.state.contracts import InvestigationState
+from packages.reasoning.decision import (
+    ConclusionType,
+    DecisionConclusion,
+    DecisionDraft,
+    DecisionReportParagraph,
+)
+
+
+def direct_field_answer(
+    state: InvestigationState, view: KnowledgeObjectView, predicate: str,
+) -> DecisionDraft | None:
+    """Render a single supported scalar from the same M4 proposition used by M6."""
+    matches = [claim for claim in view.claims if claim.predicate == predicate]
+    if len(matches) != 1:
+        return None
+    claim = matches[0]
+    if (
+        not claim.evidence or isinstance(claim.value, bool)
+        or not isinstance(claim.value, (str, int, float))
+        or claim.qualifier.get("vocabulary_scope") == "source_specific"
+    ):
+        return None
+    statement = render_claim_fact(
+        view.canonical_key, predicate, claim.value, qualifier=claim.qualifier
+    )
+    refs = list(dict.fromkeys(item.evidence_ref for item in claim.evidence))
+    labels = {
+        "cvss_score": "CVSS 评分",
+        "cvss_severity": "CVSS 严重程度",
+        "cvss_vector": "CVSS 向量",
+    }
+    target = view.canonical_key.removeprefix("cve:")
+    labels_en = predicate.replace("_", " ").replace("cvss", "CVSS")
+    paragraph = (
+        f"{target} 的{labels[predicate]}为 {claim.value}。"
+        if any("\u4e00" <= char <= "\u9fff" for char in state.goal)
+        else f"{target} has a {labels_en} of {claim.value}."
+    )
+    return DecisionDraft(
+        case_id=state.case_id,
+        case_revision=state.case_revision,
+        conclusions=[
+            DecisionConclusion(type=ConclusionType.FACT, statement=statement, evidence_refs=refs)
+        ],
+        answer_payload={predicate: claim.value},
+        report_paragraphs=[DecisionReportParagraph(text=paragraph, evidence_refs=refs)],
+        stop_reason="evidence_sufficient",
+        model_prompt_revision="product-field-read-v1",
+    )
+
+
+def direct_score_order(
+    state: InvestigationState, views: list[KnowledgeObjectView]
+) -> DecisionDraft | None:
+    if len(views) != 2:
+        return None
+    scores: dict[str, float] = {}
+    facts: list[DecisionConclusion] = []
+    paragraphs: list[DecisionReportParagraph] = []
+    for view in views:
+        answer = direct_field_answer(state, view, "cvss_score")
+        if answer is None:
+            return None
+        value = answer.answer_payload["cvss_score"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 10:
+            return None
+        scores[view.canonical_key.removeprefix("cve:")] = value
+        facts.extend(answer.conclusions)
+        paragraphs.extend(answer.report_paragraphs)
+    left, right = scores
+    higher = max(scores, key=lambda key: scores[key]) if scores[left] != scores[right] else None
+    conclusion = f"{higher} 的 CVSS 评分较高。" if higher else "两个漏洞的 CVSS 评分相同。"
+    refs = list(dict.fromkeys(ref for fact in facts for ref in fact.evidence_refs))
+    return DecisionDraft(
+        case_id=state.case_id,
+        case_revision=state.case_revision,
+        conclusions=[
+            *facts,
+            DecisionConclusion(
+                type=ConclusionType.INFERENCE, statement=conclusion, evidence_refs=refs
+            ),
+        ],
+        report_paragraphs=[
+            *paragraphs,
+            DecisionReportParagraph(text=conclusion, evidence_refs=refs),
+        ],
+        stop_reason="evidence_sufficient",
+        answer_payload={"scores": scores, "higher": higher},
+        model_prompt_revision="product-field-comparison-v1",
+    )
+
 
 def render_claim_fact(
     subject_key: str,

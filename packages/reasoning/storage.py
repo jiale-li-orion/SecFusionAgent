@@ -80,6 +80,16 @@ class DecisionResultStore:
             raise LookupError(f"decision result not found: {decision_id}")
         return _view(model)
 
+    async def get_many(
+        self, session: AsyncSession, decision_ids: set[str]
+    ) -> list[StoredDecisionResult]:
+        if not decision_ids:
+            return []
+        rows = await session.scalars(
+            select(DecisionResultModel).where(DecisionResultModel.decision_id.in_(decision_ids))
+        )
+        return [_view(row) for row in rows]
+
     async def get_optional(
         self,
         session: AsyncSession,

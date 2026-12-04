@@ -215,3 +215,148 @@ async def test_product_evidence_resolves_safe_traceable_view() -> None:
         assert restricted.json()["document_passages"] == []
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_chunk_citation_resolves_only_its_retained_revision_and_passage() -> None:
+    engine, factory = await _database()
+    app = create_app()
+
+    async def override_session() -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[database_session] = override_session
+    try:
+        async with factory() as session, session.begin():
+            artifact = await session.get(EvidenceArtifactModel, "artifact-1")
+            assert artifact is not None
+            artifact.access_rights = {"classification": "public"}
+            session.add(
+                DocumentRevisionModel(
+                    document_revision_id="later-reparse",
+                    document_id="document-1",
+                    observation_id="observation-1",
+                    external_revision="rev-7",
+                    title="Reparsed advisory",
+                    metadata_json={},
+                    content_hash="a" * 64,
+                    parser_name="selectolax-html",
+                    parser_version="4",
+                    created_at=NOW,
+                )
+            )
+            await session.flush()
+            session.add(
+                DocumentChunkModel(
+                    chunk_id="new-chunk",
+                    document_revision_id="later-reparse",
+                    ordinal=0,
+                    section="Notice",
+                    text="Text introduced by the later parser.",
+                    metadata_json={},
+                    locator={"section": "Notice", "char_start": 0},
+                    content_hash="e" * 64,
+                    chunker_version="char-window-v2",
+                    index_status="lexical_ready",
+                )
+            )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            ref = "document-chunk:document-chunk-1@document-revision-1"
+            response = await client.get(f"/api/v1/evidence/{ref}")
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["evidence_ref"] == ref
+            assert payload["source"]["source_id"] == "vendor-primary"
+            assert payload["target"]["detail"] == {
+                "subject_id": "object-1",
+                "document_revision_id": "document-revision-1",
+            }
+            assert payload["observation"]["external_revision"] == "rev-7"
+            assert payload["artifact"]["artifact_id"] == "artifact-1"
+            assert payload["locator"] == {"section": "Remediation", "char_start": 0, "char_end": 41}
+            assert payload["document_passages"] == [
+                {
+                    "chunk_ref": ref,
+                    "section": "Remediation",
+                    "text": "The vendor confirmed fixed release 2.4.1.",
+                }
+            ]
+            assert "private/internal" not in response.text
+            assert "must-not-leak" not in response.text
+            later = await client.get("/api/v1/evidence/document-chunk:new-chunk@later-reparse")
+            assert later.status_code == 200
+            assert (
+                later.json()["document_passages"][0]["text"]
+                == "Text introduced by the later parser."
+            )
+            for invalid in (
+                "document-chunk:document-chunk-1@later-reparse",
+                "document-chunk:new-chunk",
+                "document-chunk:new-chunk@current",
+                "document-chunk:@later-reparse",
+            ):
+                assert (await client.get(f"/api/v1/evidence/{invalid}")).status_code == 404
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "source_restricted",
+        "artifact_unclassified",
+        "mixed_artifacts",
+        "missing_artifact",
+        "rejected",
+    ],
+)
+async def test_public_chunk_citation_requires_public_usable_source_and_artifacts(case: str) -> None:
+    engine, factory = await _database()
+    app = create_app()
+
+    async def override_session() -> AsyncIterator[AsyncSession]:
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[database_session] = override_session
+    try:
+        async with factory() as session, session.begin():
+            artifact = await session.get(EvidenceArtifactModel, "artifact-1")
+            assert artifact is not None
+            if case != "artifact_unclassified":
+                artifact.access_rights = {"classification": "public"}
+            if case == "source_restricted":
+                source = await session.get(SourceModel, "vendor-primary")
+                assert source is not None
+                source.access_rights = {"classification": "restricted"}
+            elif case == "mixed_artifacts":
+                session.add(
+                    EvidenceArtifactModel(
+                        artifact_id="restricted-artifact",
+                        observation_id="observation-1",
+                        media_type="text/plain",
+                        storage_uri="memory://private/part",
+                        content_hash="9" * 64,
+                        access_rights={"classification": "restricted"},
+                        trust_class="external_untrusted",
+                        created_at=NOW,
+                    )
+                )
+            elif case == "missing_artifact":
+                await session.delete(artifact)
+            elif case == "rejected":
+                revision = await session.get(DocumentRevisionModel, "document-revision-1")
+                assert revision is not None
+                revision.metadata_json = {
+                    "content_quality": {"status": "rejected", "usable": False}
+                }
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(
+                "/api/v1/evidence/document-chunk:document-chunk-1@document-revision-1"
+            )
+            assert response.status_code == 404
+            assert "confirmed fixed" not in response.text
+    finally:
+        await engine.dispose()

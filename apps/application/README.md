@@ -40,6 +40,10 @@ World formation reads join processing runs to exact Knowledge revisions and then
 
 `packages/intelligence/incident/relevance.py` applies a conservative reported-security-event screen to the broad Redis incident-signal pool for the public candidate watch read. The collection owner uses the same screen before correlating two broad news feeds, so ordinary market headlines no longer create new Incident candidates. This is selection, not a promotion decision or a replacement for incident correlation. The product shows candidate source coordinates separately from durable Incident dossiers.
 
+A Product question may include `ui_locale` and a bounded, explicitly supplied `web_search_query`. Only that query reaches the search provider. The resulting excerpt receipts belong to the signed-in session and are saved under the Decision's `answer.web_search`. Each URL and quoted passage can be reopened after refresh. Search results support attributed source statements. Domain claims, including affected or fixed versions, keep their existing evidence and source-role requirements. The ordinary question and streaming endpoints share the command idempotency key and tool budget.
+
+Completed turns provide bounded user and assistant history in chronological order. Returning to a prior source reopens its recorded receipt. A new claim about the same object is checked against the current evidence state. The initial punctuation-only turn follows the interface language and an existing conversation can refer to its preceding answer.
+
 The Product QA routing seam is:
 
 ```text
@@ -116,3 +120,14 @@ uv run pytest apps/api/tests/test_product_questions.py -q
 uv run pytest apps/api/tests/test_product_edge.py -q
 make product-check
 ```
+
+
+## Unified ordinary conversations
+
+Automatic Product questions enter one conversation controller before legacy phrase routing. The controller assembles the owned history, selected object identities, readable Case summary and the previous immutable search receipt, then asks the model to select a typed action. The same conversation context and real user/assistant pairs reach final synthesis.
+
+Available actions are answer, read_local, review_sources, search and investigate. The current foreground execution permits at most three model stages and two tool actions within the caller's deadline and budget. Repeated actions and exhausted allowances lead to synthesis using the observations already collected. A new search requires the user's explicit search permission. Investigations use the existing admission, scope and ownership contracts.
+
+Local read, existing-source review and new-search outputs append to the conversation observations. The immutable Decision saves conversation_steps, conversation_observations and conversation_findings. Action notes describe user-visible work; they do not contain hidden model deliberation. A final answer cannot overwrite these earlier records. Explicit task_kind callers keep their established execution contract.
+
+The UI opens an unverified draft by default. On interruption it queries the original command receipt. An accepted investigation keeps the preceding visible draft tied to the account, session, turn and Case, while a completed Decision is the authoritative answer.

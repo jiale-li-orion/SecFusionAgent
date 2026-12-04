@@ -18,8 +18,19 @@ async def report_sources(
     citations: list[DecisionCitation],
 ) -> list[ReportSource]:
     result = []
-    for ref in dict.fromkeys(item.evidence_ref for item in citations):
-        if ref.startswith("document-chunk:"):
+    by_ref = {item.evidence_ref: item for item in citations}
+    for ref, citation in by_ref.items():
+        if ref.startswith("web-result:"):
+            locator = citation.locator
+            url = locator.get("url")
+            result.append(
+                ReportSource(
+                    evidence_ref=ref,
+                    label=str(locator.get("title") or citation.source_ref or ref),
+                    url=url if isinstance(url, str) else None,
+                )
+            )
+        elif ref.startswith("document-chunk:"):
             chunk_id, separator, revision_id = ref.removeprefix("document-chunk:").partition("@")
             if not separator:
                 continue

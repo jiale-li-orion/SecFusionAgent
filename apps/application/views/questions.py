@@ -24,3 +24,8 @@ class QuestionResultView(BaseModel):
         elif self.investigation is None or self.decision is not None:
             raise ValueError("accepted question requires investigation only")
         return self
+
+
+class QuestionReceiptView(BaseModel):
+    status: Literal["pending", "completed", "failed"]
+    result: QuestionResultView | None = None

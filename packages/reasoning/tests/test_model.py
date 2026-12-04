@@ -321,3 +321,71 @@ def test_continuation_purpose_is_a_bounded_machine_field() -> None:
             purpose="x" * 129,
             reason="Current state is insufficient.",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "finish,has_evidence,partial",
+    [("length", True, True), ("stop", True, False), ("length", False, False)],
+)
+async def test_truncated_product_report_uses_only_current_cited_records(
+    finish, has_evidence, partial
+):
+    from packages.shared.model_provider import (
+        ModelProviderMalformedOutputError,
+        ProviderResponseMetadata,
+    )
+
+    class Truncated:
+        name, version = "fixture", "1"
+
+        async def generate_structured(self, request, response_model):
+            raise ModelProviderMalformedOutputError(
+                "malformed",
+                response_metadata=ProviderResponseMetadata(
+                    actual_model="fixture", finish_reason=finish
+                ),
+                raw_response_content="unvalidated draft",
+            )
+
+    state = _state()
+    state.confirmed = [
+        InvestigationStateItem(
+            proposition="A field with a published source",
+            evidence_refs=["evidence:1"],
+            writer="fixture",
+            reason_code="verified",
+            updated_revision=1,
+        )
+    ]
+    citations = [CitationSource(evidence_ref="evidence:1")] if has_evidence else []
+    plan = ModelDecisionPlanner(Truncated()).plan(state, citation_sources=citations,
+             include_report=True, runtime_metadata={"product_request_id": "turn"})
+    if not partial:
+        with pytest.raises(ModelProviderMalformedOutputError):
+            await plan
+        return
+    draft = await plan
+    assert isinstance(draft, DecisionDraft)
+    decision = DecisionService().decide(state, draft, citation_sources=citations)
+    assert decision.stop_reason == "partial_evidence"
+    assert decision.citations[0].evidence_ref == "evidence:1"
+    assert decision.report_paragraphs[0].text == state.confirmed[0].proposition
+    assert "unvalidated draft" not in decision.model_dump_json()
+
+@pytest.mark.asyncio
+async def test_recent_displayed_history_bounds_message_pairs_and_keeps_them_in_order() -> None:
+    provider = _Provider(DecisionPlannerResponse(action=FinalDecisionProposal(
+        answer_payload={}, stop_reason="evidence_sufficient")))
+    await ModelDecisionPlanner(provider).plan(
+        _state(), citation_sources=[],
+        session_context=[{"turn_index": i, "user_input": f"{i} " + "x" * 1800,
+                          "assistant_text": f"{i} " + "y" * 2400} for i in range(6)],
+    )
+    request = provider.requests[0]
+    assert [turn.user_text[0] for turn in request.conversation] == ["2", "3", "4", "5"]
+    assert all(
+        len(turn.user_text) == 1200 and len(turn.assistant_text) == 1800
+        for turn in request.conversation
+    )
+    assert all("assistant_text" not in item for item in request.data["session_context"])

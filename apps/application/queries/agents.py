@@ -529,6 +529,7 @@ async def get_agent_task_detail(
                 requested_model=model_request_by_id[item.model_request_id].requested_model,
                 actual_model=item.actual_model,
                 status=item.status,
+                failure_code=_public_model_failure(item.failure_class),
                 ordinal=item.ordinal,
                 latency_ms=item.latency_ms,
                 input_tokens=_optional_int(item.usage_json.get("input_tokens")),
@@ -751,6 +752,27 @@ def _capability_view(item: CapabilityInvocationModel) -> AgentCapabilityActivity
 
 def _optional_string(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+_PUBLIC_MODEL_FAILURES = {
+    "invalid_json": "invalid_json",
+    "schema_validation_failed": "invalid_output",
+    "invalid_output": "invalid_output",
+    "max_tokens": "output_limit",
+    "output_limit": "output_limit",
+    "timeout_before_response": "timeout",
+    "rate_limited": "rate_limited",
+    "payment_required": "payment_required",
+    "network_error": "unavailable",
+    "provider_5xx": "unavailable",
+    "auth_error": "rejected",
+    "cancelled_after_dispatch": "cancelled",
+}
+
+
+def _public_model_failure(value: str | None) -> str | None:
+    """Task owners may read a normalized reason, never the provider's raw exception."""
+    return _PUBLIC_MODEL_FAILURES.get(value, "other") if value else None
 
 
 def _optional_int(value: object) -> int | None:

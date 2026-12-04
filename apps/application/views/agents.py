@@ -138,6 +138,7 @@ class AgentModelAttemptView(BaseModel):
     requested_model: str
     actual_model: str
     status: str
+    failure_code: str | None = None
     ordinal: int
     latency_ms: int | None = None
     input_tokens: int | None = None

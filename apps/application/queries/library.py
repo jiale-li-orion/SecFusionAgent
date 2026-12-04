@@ -7,6 +7,7 @@ Python applies the shared legacy quality gate so totals and pages use the same g
 
 from collections import Counter
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
 from sqlalchemy import func, or_, select
@@ -50,6 +51,21 @@ LANDING_TITLES = frozenset(
 )
 PASSAGE_LIMIT = 6000
 EXCERPT_LIMIT = 1800
+
+
+@lru_cache(maxsize=1024)
+def _classify_public_material(
+    title: str, summary: str, section: str | None, passage: str,
+    canonical_url: str | None, has_chunk: bool,
+) -> tuple[str, ...] | None:
+    """Reuse text-only work after the SQL query has checked current publication rights."""
+    if not title or title.casefold().strip(" .:/—-") in LANDING_TITLES:
+        return None
+    if not assess_document_quality(summary or passage, title, canonical_url=canonical_url).usable:
+        return None
+    if has_chunk and not assess_document_quality(f"{section or ''}\n{passage}", title).usable:
+        return None
+    return tuple(material_subjects(title, f"{summary}\n{passage}"))
 
 
 async def list_material_library(
@@ -209,19 +225,12 @@ async def list_material_library(
             summary = (row["summary"] or "").strip()
             passage = row["passage"] or ""
             excerpt = summary or passage
-            if not title or title.casefold().strip(" .:/—-") in LANDING_TITLES:
-                continue
-            if not assess_document_quality(
-                excerpt, title, canonical_url=row["canonical_url"]
-            ).usable:
-                continue
-            if (
-                row["chunk_id"]
-                and not assess_document_quality(f"{row['section'] or ''}\n{passage}", title).usable
-            ):
+            subjects = _classify_public_material(
+                title, summary, row["section"], passage, row["canonical_url"], bool(row["chunk_id"])
+            )
+            if subjects is None:
                 continue
             cat = categories[row["source_id"]]
-            subjects = material_subjects(title, f"{summary}\n{passage}")
             totals["corpus"] += 1
             category_counts[cat] += 1
             source_counts[row["source_id"]] += 1

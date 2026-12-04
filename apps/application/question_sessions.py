@@ -21,7 +21,13 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
-from apps.application.errors import PermissionDeniedError, ResourceNotFoundError
+from apps.application.errors import (
+    LifecycleConflictError,
+    PermissionDeniedError,
+    ResourceNotFoundError,
+)
+from apps.application.views.investigations import DecisionView
+from packages.runtime.storage.models import ExecutionRunModel
 from packages.shared.db import Base
 
 
@@ -106,6 +112,10 @@ class QuestionSessionHistoryPage(BaseModel):
     turns: list[QuestionSessionTurn]
     has_more: bool
     next_before_turn: int | None = None
+
+
+class QuestionSessionHistoryWithDecisions(QuestionSessionHistoryPage):
+    decisions: dict[str, DecisionView]
 
 
 class QuestionSessionStore:
@@ -204,16 +214,34 @@ class QuestionSessionStore:
         *,
         session_id: str | None,
         principal: str,
+        for_new_turn: bool = False,
     ) -> QuestionSessionContext:
         if session_id is None:
             return QuestionSessionContext(session_id=str(uuid4()), principal=principal)
-        model = await session.get(QuestionSessionModel, session_id)
+        model = await session.get(QuestionSessionModel, session_id, with_for_update=for_new_turn)
         if model is None:
             raise ResourceNotFoundError(
                 "question session not found",
                 context={"session_id": session_id},
             )
         _require_principal(model, principal)
+        if for_new_turn:
+            active_envelopes = await session.scalars(
+                select(ExecutionRunModel.envelope_json).where(
+                    ExecutionRunModel.status.in_(("created", "running")),
+                    ExecutionRunModel.envelope_json["trace_context"]["product_session_id"].as_string()
+                    == session_id,
+                )
+            )
+            for envelope in active_envelopes:
+                deadline = datetime.fromisoformat(
+                    str(envelope["deadline_at"]).replace("Z", "+00:00")
+                )
+                if deadline > self._now():
+                    raise LifecycleConflictError(
+                        "the previous question in this session is still running",
+                        context={"session_id": session_id},
+                    )
         rows = list(
             await session.scalars(
                 select(QuestionSessionTurnModel)
@@ -229,6 +257,19 @@ class QuestionSessionStore:
             state_carry_policy=model.state_carry_policy,
             turns=[_turn_view(item) for item in rows],
         )
+
+    async def current_head_matches(
+        self, session: AsyncSession, context: QuestionSessionContext
+    ) -> bool:
+        """Lock the conversation through publication of a result computed from this head."""
+        row = await session.get(QuestionSessionModel, context.session_id, with_for_update=True)
+        if row is None:
+            return context.latest_turn is None
+        _require_principal(row, context.principal)
+        head = await session.scalar(select(func.max(QuestionSessionTurnModel.turn_index)).where(
+            QuestionSessionTurnModel.session_id == context.session_id
+        ))
+        return (head or 0) == (context.latest_turn.turn_index if context.latest_turn else 0)
 
     async def append_turn(
         self,
