@@ -1,4 +1,3 @@
-import { Button } from './ui/button'
 import { useReducedMotion } from 'motion/react'
 import * as motion from 'motion/react-m'
 import { UiThemeProvider } from './ui/theme'
@@ -78,7 +77,6 @@ export function Shell({ children }: { children: React.ReactNode }) {
         {nav.map(({ path, key, label, icon: Icon }) => <Link key={key} to={path} aria-current={space === key ? 'page' : undefined}>{space === key && <motion.span aria-hidden="true" className="sf-nav-selection" layoutId="primary-navigation" transition={reducedMotion ? { duration: 0 } : { type: 'spring', stiffness: 440, damping: 34 }} />}<Icon size={21} weight={space === key ? 'fill' : 'regular'} aria-hidden="true"/><span>{label}</span></Link>)}
       </nav>
       <div className="sf-header-tools">
-        <Button variant="ghost" size="sm" className="sf-search-trigger" onClick={() => { setSearchOpen(true); setCommandIndex(0) }} aria-label={text('搜索情报、事件和任务', 'Search intelligence, events and tasks')}><Search size={17} /><span>{text('搜索', 'Search')}</span><kbd>⌘ K</kbd></Button>
         <button className="sf-language" onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')} aria-label={text('切换英文', 'Switch to Chinese')}>{language === 'zh' ? 'EN' : '中'}</button>
         <Suspense fallback={<span className="text-xs text-muted-foreground" role="status">{text('读取账户…', 'Loading account…')}</span>}><AccountControl /></Suspense>
       </div>

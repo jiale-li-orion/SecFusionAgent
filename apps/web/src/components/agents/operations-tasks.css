@@ -65,6 +65,38 @@
 .ops-tool-list summary { display: flex; justify-content: space-between; gap: 15px; font-size: 13px; }
 .ops-tool-list summary span { font-size: 12px; color: var(--ui-muted-foreground); }
 .ops-empty { padding: 32px 16px; color: var(--ui-muted-foreground); font-size: 13px; line-height: 1.8; }
+.ops-tasks-page[data-detail='true'] { max-width:1040px; padding:16px clamp(16px,4vw,54px) 44px; }
+.ops-tasks-page[data-detail='true'] > .workspace-heading,.ops-tasks-page[data-detail='true'] > .ops-task-sections { display:none; }
+.ops-tasks-page[data-detail='true'] .ops-task-back { margin:0 0 10px; }
+.ops-detail-overview { display:grid; gap:12px; min-width:0; }
+.ops-detail-byline,.ops-retained-records { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px 16px; }
+.ops-detail-byline time,.ops-retained-records { font-size:13px; color:var(--ui-muted-foreground); }
+.ops-task-detail .ops-detail-overview h1 { font-size:clamp(20px,2.25vw,31px); line-height:1.32; margin:0; }
+.ops-task-detail .ops-detail-reason { padding:10px 14px; border-left:3px solid var(--ui-primary); background:var(--ui-card); }
+.ops-task-detail[data-state='failure'] .ops-detail-reason { border-color:var(--ui-destructive); }
+.ops-task-detail[data-state='waiting'] .ops-detail-reason { border-color:var(--ui-warning); }
+.ops-task-detail .ops-detail-reason h3 { margin:0 0 4px; font-size:14px; }
+.ops-task-detail .ops-detail-reason p { margin:0; font-size:16px; line-height:1.6; }
+.ops-task-detail .ops-detail-reason .ops-task-next,.ops-task-detail .ops-recorded-failure { margin-top:4px; font-size:14px; }
+.ops-retained-records button { min-height:32px; text-align:left; color:var(--ui-foreground); text-decoration:underline; text-underline-offset:.2em; }
+.ops-retained-records button span { display:inline-block; margin-left:6px; color:var(--ui-muted-foreground); }
+.ops-task-detail .ops-scope { margin:0; font-size:13px; color:var(--ui-muted-foreground); }
+.ops-task-detail .ops-scope p { margin:5px 0; }
+.ops-detail-overview .ops-task-links:empty,.ops-retained-records:empty { display:none; }
+.ops-event-stages > details { border-bottom:1px solid var(--ui-border); }
+.ops-event-stages > details > summary { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:44px; color:var(--ui-muted-foreground); font-size:13px; }
+.ops-event-stages > details > summary::before { content:'▸'; }
+.ops-event-stages > details[open] > summary::before { content:'▾'; }
+.ops-event-stages > details > summary > span:first-of-type { flex:1; min-width:0; }
+.ops-event-stages > details > summary strong { color:var(--ui-foreground); }
+.ops-event-stages summary small { display:block; }
+.ops-event-stages ol { margin:0 0 8px 16px; }
+.ops-event-stages li small { color:var(--ui-muted-foreground); }
+@media (max-width:700px) {
+  .ops-tasks-page[data-detail='true'] { padding:12px 14px 74px; }
+  .ops-detail-overview { gap:9px; }
+  .ops-retained-records button,.ops-task-detail .ops-scope summary { min-height:44px; }
+}
 @media (max-width: 700px) {
   .ops-tasks-page { padding-top: 18px; }
   .ops-task-toolbar { align-items: stretch; flex-direction: column; gap: 12px; }

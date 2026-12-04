@@ -94,7 +94,10 @@ export function DossierReader(props: Props) {
               : text('情报档案', 'Intelligence dossier')
         }
         coordinate={obj.object_id}
-        stats={[
+        stats={isDocument && props.document ? [
+          { label: text('个文档片段', 'document passages'), value: props.document.chunk_count },
+          { label: text('条已记录事实', 'recorded facts'), value: obj.claims.length },
+        ] : [
           { label: text('事实', 'facts'), value: obj.claims.length },
           { label: text('关系', 'relations'), value: obj.relations.length },
           { label: text('份证据', 'evidence references'), value: evidenceCount },
@@ -129,7 +132,7 @@ export function DossierReader(props: Props) {
         )}
       </TabsList>
       <TabsContent value="dossier">
-        {isDocument && <DocumentIndexDossier document={props.document} loading={props.documentLoading} error={props.documentError} />}
+        {isDocument && <DocumentIndexDossier onEvidence={onEvidence} document={props.document} loading={props.documentLoading} error={props.documentError} />}
         <DossierFacts obj={obj} onEvidence={onEvidence} />
       </TabsContent>
       <TabsContent value="graph">
@@ -197,7 +200,10 @@ function DossierFacts({ obj, onEvidence }: { obj: KnowledgeObject; onEvidence: (
             <h2>{text(...groupLabels[group.title])}</h2>
             {group.claims.map((claim) => (
               <article key={claim.claim_id} className="dossier-fact">
-                <h3>{evidenceFieldLabel(claim.predicate, text)}</h3>
+                <h3>{evidenceFieldLabel(claim.predicate, text, claim.qualifier?.source_id)}
+                  {claim.qualifier?.vocabulary_scope === 'canonical' && <small>{text('规范字段', 'Canonical field')}</small>}
+                  {claim.qualifier?.vocabulary_scope === 'source_specific' && <small>{text('来源专属字段', 'Source-specific field')}</small>}
+                </h3>
                 <p>{evidenceValueLabel(claim.predicate, claim.value, text)}</p>
                 <div className="dossier-fact-footer">
                   <EvidenceCapsules evidence={claim.evidence} onEvidence={onEvidence} compact />
@@ -307,7 +313,7 @@ function DossierSources({ obj, onEvidence }: { obj: KnowledgeObject; onEvidence:
             <span className="dossier-source-number">{String(index + 1).padStart(2, '0')}</span>
             <div>
               <SourceIdentity source={ref.source_id} url={ref.canonical_url} />
-              <strong>{[...labels].map((label) => evidenceFieldLabel(label, text)).join(' · ')}</strong>
+              <strong>{[...labels].map((label) => evidenceFieldLabel(label, text, ref.source_id)).join(' · ')}</strong>
               <small>
                 {text('采集于', 'Observed')} {formatDate(ref.observed_at)}
                 {ref.external_revision ? ` · ${text('版本', 'Revision')} ${ref.external_revision}` : ''}

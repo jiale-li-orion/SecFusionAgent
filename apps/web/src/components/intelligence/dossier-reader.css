@@ -137,3 +137,13 @@
 .dossier-fact:target { background:#eef2e9; }
 .dossier-reader .evidence-capsules [data-slot=button] { border-color:transparent; border-radius:0; background:transparent; text-decoration:underline; text-decoration-color:#b8c4b9; text-underline-offset:4px; }
 .coverage-detail { animation:sf-ink-in .4s ease both; }
+
+.dossier-reader .document-index-dossier { padding:8px 0 22px; }
+.document-byline { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 16px; font-size:14px; color:var(--ui-muted-foreground); }
+.document-byline strong { color:var(--ui-foreground); font-size:16px; }
+.dossier-reader .document-source-excerpt { max-width:70ch; padding:16px 0; color:var(--ui-foreground); }
+.document-source-excerpt h2 { margin:0; font-size:17px; font-weight:650; }
+.document-source-excerpt p { margin:8px 0; font-size:17px; line-height:1.7; overflow-wrap:anywhere; }
+.document-verify { display:inline-flex; align-items:center; gap:6px; min-height:44px; padding:0 2px; color:var(--evidence-accent); font-size:14px; }
+.document-verify:hover { text-decoration:underline; }
+.dossier-fact h3 small { margin-inline-start:10px; font-size:12px; font-weight:400; color:var(--ui-muted-foreground); }

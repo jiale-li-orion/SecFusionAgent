@@ -1,4 +1,3 @@
-import { DevelopingField } from '../ui/developing-field'
 import { useRef, useState } from 'react'
 import { Activity, BookOpen, Braces, Bug, Fingerprint, Globe2, Radio, Scale, Shield, X } from '../ui/icons'
 import type { WorldFormation, WorldOverview, WorldStory, WorldKnowledgeChange } from '../../lib/api/world'
@@ -41,7 +40,7 @@ export function WorldScene(props: Props) {
   const { text, language } = useI18n()
   const formationTrigger = useRef<HTMLButtonElement>(null)
   const compact = useMediaQuery('(max-width: 850px)')
-  const [showSource, setShowSource] = useState(Boolean(region))
+  const [showSource, setShowSource] = useState(Boolean(region && !focusedId))
   const direction = categories.find(c => c.key === region)
   const sourceView = view === 'stories' || view === 'sources' || !['hot', 'formation'].includes(view)
   const available = view === 'hot' ? hotStories : stories.filter(s => s.kind !== 'HotVulnerability' || region === 'vulnerability')
@@ -61,9 +60,9 @@ export function WorldScene(props: Props) {
   function selectStory(story: WorldStory) { onFocus(story); setShowSource(false) }
 
   return <section className="world-page" data-develop-scope aria-label={text('安全情报世界', 'Security intelligence world')}>
-    <header className="world-heading development-heading"><DevelopingField variant="world" className="heading-imprint imprint-world"/>
+    <header className="world-heading">
       <div><h1>{text('看见变化，发现关联。', 'See change. Find connections.')}</h1><p>{text('从八类来源出发，探索正在发生的安全变化。', 'Explore emerging security changes across eight source domains.')}</p></div>
-      <div className="world-sync"><span className={overview ? 'world-status-dot' : 'world-status-dot is-unavailable'} />{overview ? <span>{text('最近更新', 'Updated')}<time dateTime={overview.generated_at}>{new Date(overview.generated_at).toLocaleTimeString(language === 'zh' ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit' })}</time></span> : <span>{overviewFailed ? text('状态暂不可用', 'Status unavailable') : text('读取世界状态', 'Reading world state')}</span>}{overviewFailed && <button onClick={onOverviewRetry}>{text('重试', 'Retry')}</button>}</div>
+      <div className="world-sync"><span className={overview ? 'world-status-dot' : 'world-status-dot is-unavailable'} />{overview ? <span>{text('状态更新时间', 'Status updated')}<time dateTime={overview.generated_at}>{new Date(overview.generated_at).toLocaleTimeString(language === 'zh' ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit' })}</time></span> : <span>{overviewFailed ? text('状态暂不可用', 'Status unavailable') : text('读取世界状态', 'Reading world state')}</span>}{overviewFailed && <button onClick={onOverviewRetry}>{text('重试', 'Retry')}</button>}</div>
     </header>
 
     <UiThemeProvider theme="light"><div className="world-stage ui-day">
@@ -71,11 +70,11 @@ export function WorldScene(props: Props) {
 
       <div className={`world-content  ${showSource && direction && sourceView ? 'world-content-inspecting' : ''}`}>
         <UiThemeProvider theme="dark"><div className="world-main ui-night dark">
-          {view !== 'hot' ? <EvidenceAtlas directions={categories} overview={overview} stories={visible} focusedId={focused?.story_id} region={region} onSource={selectSource} onFocus={selectStory} /> : <WorldHotField stories={hotStories} focusedId={focused?.story_id} total={hotTotal} failed={hotFailed} pending={hotPending} page={hotPage} pageSize={hotPageSize} onPage={onHotPage} onFocus={selectStory} onRetry={onHotRetry} />}
+          {view !== 'hot' ? <EvidenceAtlas paused={showSource} directions={categories} overview={overview} stories={visible} focusedId={focused?.story_id} region={region} onSource={selectSource} onFocus={selectStory} /> : <WorldHotField stories={hotStories} focusedId={focused?.story_id} total={hotTotal} failed={hotFailed} pending={hotPending} page={hotPage} pageSize={hotPageSize} onPage={onHotPage} onFocus={selectStory} onRetry={onHotRetry} />}
         </div></UiThemeProvider>
         <div className="world-focus-panel" aria-live="polite">
           {showSource && direction && sourceView && !compact ? <WorldSourceInspector category={direction.key} label={text(direction.zh, direction.en)} path={direction.path} materials={stories} onClose={() => setShowSource(false)} onFocus={selectStory} />
-            : focused ? <WorldStoryCard story={focused} onOpen={onOpen} onInvestigate={onInvestigate} />
+            : focused ? <WorldStoryCard key={focused.story_id} story={focused} onOpen={onOpen} onInvestigate={onInvestigate} />
             : <div className="world-empty" role={readFailed ? 'alert' : 'status'}><Radio size={24} /><h2>{readFailed ? text('暂时无法读取动态', 'Signals are unavailable') : readPending ? text('正在读取世界动态', 'Reading world signals') : text('等待新的变化', 'Awaiting new signals')}</h2><p>{text('来源状态与已留存的材料可以独立浏览。', 'Source status and retained material remain available to explore.')}</p>{readFailed && <button className="world-text-action" onClick={retry}>{text('重新读取', 'Retry')}</button>}</div>}
         </div>
       </div>

@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { build } from 'esbuild'
+import { loadPresentationModule } from './load-presentation-module.mjs'
 
-const compiled = await build({ entryPoints: ['src/lib/taskPresentation.ts'], bundle: true, format: 'esm', platform: 'node', write: false })
-const { taskAttentionGroups, taskOutcome, taskResult } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`)
+const { taskAttentionGroups, taskOutcome, taskResult } = await loadPresentationModule('src/lib/taskPresentation.ts')
 const asOf = '2026-10-12T12:00:00Z'
 const task = (run_id, overrides = {}) => ({ run_id, case_id: null, parent_run_id: null, predecessor_run_id: null, status: 'failed', stop_reason: 'question_reasoning_failed', updated_at: '2026-10-12T10:00:00Z', ...overrides })
 const en = (_zh, english) => english

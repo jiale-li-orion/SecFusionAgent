@@ -1,7 +1,23 @@
+import type { EvidenceNeedSummary } from './api/investigations'
 import type { InvestigationFinding, InvestigationView, ProductRuntimeEvent } from './api'
 import { rolePresentation } from './agentRuntimePresentation'
 
 type Translate = (zh: string, en: string) => string
+
+export const isLiveInvestigation = (status?: string) => status === 'created' || status === 'active' || status === 'waiting'
+
+export function evidenceNeedRoleLabel(role: string, need: EvidenceNeedSummary, goal: string, text: Translate) {
+  if (role === 'primary') {
+    const asksForFixAdvisory = need.purpose === 'verify_fix_release' && /公告|advisory|bulletin/i.test(need.question)
+    const asksForVendor = /厂商|维护者|vendor|maintainer/i.test(`${goal} ${need.question}`)
+    return asksForFixAdvisory && asksForVendor ? text('厂商或维护者的一手公告', 'First-party vendor or maintainer advisory') : text('一手来源', 'Primary source')
+  }
+  const labels: Record<string, [string, string]> = {
+    secondary: ['二手来源', 'Secondary source'], independent: ['独立来源', 'Independent source'],
+    authoritative: ['权威来源', 'Authoritative source'],
+  }
+  return labels[role] ? text(...labels[role]) : role
+}
 
 export function runtimeActorLabel(roleId: string | null | undefined, text: Translate) {
   const role = roleId ? rolePresentation[roleId] : null

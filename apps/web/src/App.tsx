@@ -1,5 +1,5 @@
 import { Component, Suspense, lazy, type ErrorInfo, type ReactNode } from 'react'
-import { AnimatePresence, LazyMotion, useReducedMotion } from 'motion/react'
+import { LazyMotion, useReducedMotion } from 'motion/react'
 import * as motion from 'motion/react-m'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { Shell } from './components/Shell'
@@ -20,23 +20,21 @@ const AuthPage = lazy(() => import('./pages/AuthPage').then((module) => ({ defau
 export default function App() {
   const location = useLocation()
   const reduceMotion = Boolean(useReducedMotion())
-  const transition = routeTransition(location.pathname, reduceMotion)
+  const transition = routeTransition(reduceMotion)
   const routeSpace = routeSpaceName(location.pathname)
   const selection = new URLSearchParams(location.search)
   const intelligenceIdentity = ['object', 'incident', 'cve', 'q', 'hot'].map(key => selection.get(key) ?? '').join('|')
 
   return (
-    <ProductErrorBoundary key={location.pathname}>
+    <ProductErrorBoundary route={location.pathname}>
       <LazyMotion features={loadMotionFeatures}>
       <Shell>
         <Suspense fallback={<ProductSpaceLoader space={routeSpace} />}>
-          <AnimatePresence mode="wait" initial={false}>
             <motion.div
               key={location.pathname}
               className={`route-stage route-space-${routeSpace}`}
               initial={transition.initial}
               animate={transition.animate}
-              exit={transition.exit}
               transition={{ duration: transition.duration, ease: [0.22, 1, 0.36, 1] }}
             >
               <Routes location={location}>
@@ -51,7 +49,6 @@ export default function App() {
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             </motion.div>
-          </AnimatePresence>
         </Suspense>
       </Shell>
       </LazyMotion>
@@ -63,11 +60,17 @@ type ProductErrorBoundaryState = {
   failed: boolean
 }
 
-class ProductErrorBoundary extends Component<{ children: ReactNode }, ProductErrorBoundaryState> {
+type ProductBoundaryProps = { children: ReactNode; route: string }
+
+class ProductErrorBoundary extends Component<ProductBoundaryProps, ProductErrorBoundaryState> {
   state: ProductErrorBoundaryState = { failed: false }
 
   static getDerivedStateFromError(): ProductErrorBoundaryState {
     return { failed: true }
+  }
+
+  componentDidUpdate(previous: ProductBoundaryProps) {
+    if (this.state.failed && previous.route !== this.props.route) this.setState({ failed: false })
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
@@ -106,12 +109,11 @@ function routeSpaceName(pathname: string) {
   return 'world'
 }
 
-function routeTransition(pathname: string, reduceMotion = false) {
+function routeTransition(reduceMotion: boolean) {
   return {
-    duration: reduceMotion ? 0 : .16,
-    initial: { opacity: reduceMotion ? 1 : 0, y: reduceMotion || pathname === '/' ? 0 : 6 },
-    animate: { opacity: 1, y: 0 },
-    exit: { opacity: 0, y: 0 },
+    duration: reduceMotion ? 0 : .10,
+    initial: { opacity: reduceMotion ? 1 : .96 },
+    animate: { opacity: 1 },
   }
 }
 

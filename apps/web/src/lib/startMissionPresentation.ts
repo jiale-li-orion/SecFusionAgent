@@ -1,5 +1,3 @@
-import type { QuestionResult } from './api'
-
 export function missionTargetDossierPath(raw: string, requestId: string) {
   const target = parseMissionTarget(raw)
   if (!target) return null
@@ -50,20 +48,4 @@ export function modeDescriptionEn(id: string) {
     INVESTIGATE: 'Investigate the selected object across multiple steps, choosing tools and sources around evidence gaps.',
     WATCH: 'Track the selected object and continue when new evidence or dependencies arrive.',
   } as Record<string, string>)[id] ?? id
-}
-
-export function summarizeDecision(result: QuestionResult) {
-  const decision = result.decision
-  if (!decision) return 'Decision returned.'
-  const answerItems = Object.entries(decision.answer ?? {}).slice(0, 4)
-  if (answerItems.length) return answerItems.map(([key, value]) => `${key}: ${formatDecisionAnswerValue(value)}`).join(' · ')
-  const conclusion = decision.conclusions?.[0]?.statement
-  if (conclusion) return conclusion
-  return `Decision ${decision.decision_id ?? ''} completed.`
-}
-
-export function formatDecisionAnswerValue(value: unknown) {
-  if (value == null) return '—'
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value)
-  return JSON.stringify(value)
 }

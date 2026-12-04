@@ -1,65 +1,44 @@
-import { useMemo } from 'react'
 import { useI18n } from '../../lib/i18n'
-import { usePacedStreamText } from './usePacedStreamText'
+import type { SearchReceipt } from '../../lib/questionSources'
+import type { OpenEvidence } from '../../lib/decisionPresentation'
+import type { ReceiptState } from './useQuestionRecovery'
+import { SearchSources } from './SearchSources'
 
-function streamingString(raw: string, start: number): string {
-  let escaped = false
-  let text = ''
-  for (const char of raw.slice(start)) {
-    if (escaped) {
-      text += char === 'n' ? '\n' : char === 't' ? ' ' : char
-      escaped = false
-    } else if (char === '\\') escaped = true
-    else if (char === '"') break
-    else text += char
-  }
-  return text
+type Props = {
+  draft: string; reasoning: string; phase: string; receipt: SearchReceipt | null
+  reasoningOpen: boolean; onReasoningOpen: (open: boolean) => void; onEvidence: OpenEvidence
+  receiptState: ReceiptState; checking: boolean; hasFailureRecord: boolean; onRecover: () => void
 }
-
-function previewReport(raw: string): string {
-  const reportStart = raw.indexOf('"report_paragraphs"')
-  if (reportStart < 0) return ''
-  const arrayStart = raw.indexOf('[', reportStart + '"report_paragraphs"'.length)
-  if (arrayStart < 0) return ''
-  let depth = 1
-  let inString = false
-  let escaped = false
-  let arrayEnd = raw.length
-  for (let index = arrayStart + 1; index < raw.length; index += 1) {
-    const char = raw[index]
-    if (inString) {
-      if (escaped) escaped = false
-      else if (char === '\\') escaped = true
-      else if (char === '"') inString = false
-    } else if (char === '"') inString = true
-    else if (char === '[') depth += 1
-    else if (char === ']' && --depth === 0) { arrayEnd = index; break }
-  }
-  const paragraphs = raw.slice(arrayStart + 1, arrayEnd)
-  return [...paragraphs.matchAll(/"text"\s*:\s*"/g)]
-    .map(match => streamingString(paragraphs, (match.index ?? 0) + match[0].length))
-    .filter(Boolean)
-    .join('\n\n')
-}
-
-export function StreamedDecisionDraft({ draftRaw, reasoningRaw, reasoningOpen, onReasoningOpen, phase }: {
-  draftRaw: string
-  reasoningRaw: string
-  reasoningOpen: boolean
-  onReasoningOpen: (open: boolean) => void
-  phase: string
-}) {
+export function StreamedDecisionDraft({draft, reasoning, reasoningOpen, onReasoningOpen, phase, receipt, onEvidence, receiptState, checking, hasFailureRecord, onRecover}: Props) {
   const { text } = useI18n()
-  const report = useMemo(() => previewReport(draftRaw), [draftRaw])
-  const visibleReport = usePacedStreamText(report)
-  const visibleReasoning = usePacedStreamText(reasoningRaw)
-  const failed = phase === 'failed'
-
-  return <div className="qa-answer">
-    <small>{!failed && <i className="qa-live-dot" />}{failed ? text('本次生成未完成', 'ANSWER STREAM INTERRUPTED') : text('正在形成证据研判', 'EVIDENCE DECISION IN PROGRESS')}</small>
-    {report ? <p className="qa-draft-text" aria-live="off">{failed ? report : visibleReport}{!failed && <span className="qa-caret" />}</p>
-      : <p className="qa-muted">{failed ? text('未形成可验证答案，可修改问题后重试。', 'No validated answer was formed. Edit the question and retry.') : draftRaw ? text('正在组织可追溯报告…', 'Composing the traceable report…') : phase === 'connecting' ? text('正在建立安全流…', 'Connecting to the answer stream…') : text('正在检索上下文并核对证据…', 'Retrieving context and checking evidence…')}</p>}
-    {draftRaw && <small className="qa-draft-label">{failed ? text('未完成草稿 · 未经证据校验', 'INCOMPLETE DRAFT · NOT EVIDENCE-VALIDATED') : text('生成中 · 尚未经证据校验', 'GENERATING · NOT YET EVIDENCE-VALIDATED')}</small>}
-    {reasoningRaw && <details open={reasoningOpen} onToggle={event => onReasoningOpen(event.currentTarget.open)} className="qa-reasoning"><summary>{text('模型推理流', 'Model reasoning stream')}</summary><pre aria-live="off">{failed ? reasoningRaw : visibleReasoning}</pre></details>}
+  const ended = phase === 'failed' || phase === 'stopped' || phase === 'interrupted'
+  if (ended) {
+    const terminal = receiptState === 'failed' || (phase === 'failed' && receiptState !== 'pending')
+    const status = phase === 'stopped' ? text('已停止接收', 'Receiving stopped') : terminal ? text('本次执行未完成', 'This run did not finish') : text('回答连接中断', 'Connection interrupted')
+    const progress = checking ? text('正在查找已保存的结果', 'Checking for a saved result')
+      : receiptState === 'pending' ? text('请求已受理，等待归档', 'Request accepted, awaiting a saved result') : ''
+    const action = terminal ? hasFailureRecord ? text('查看失败记录', 'View the failed run') : text('编辑提问', 'Edit question')
+      : receiptState === 'missing' ? text('重试这次提问', 'Retry this question') : text('恢复回答', 'Recover answer')
+    return <div className="qa-answer qa-stream qa-interruption" data-phase={phase} data-receipt={receiptState}>
+      <p className="qa-stream-status" role="status">{status}{progress ? ' · ' + progress : ''}</p>
+      {(draft || reasoning || receipt) && <details className="qa-interrupted-draft" open>
+        <summary>{text('未核验草稿', 'Unverified draft')}</summary>
+        {draft && <p className="qa-draft-text">{draft}</p>}
+        {reasoning && <details className="qa-reasoning" open={reasoningOpen} onToggle={event => onReasoningOpen(event.currentTarget.open)}><summary>{text('模型分析过程','Model reasoning')}</summary><pre>{reasoning}</pre></details>}
+        {receipt && <SearchSources receipt={receipt} onEvidence={onEvidence} />}
+      </details>}
+      <button type="button" className="qa-retry" disabled={checking} onClick={onRecover}>{action}</button>
+    </div>
+  }
+  const status = draft ? text('正在生成回答', 'Writing the answer') : reasoning ? text('正在分析问题', 'Analyzing the question')
+    : phase === 'connecting' ? text('正在连接', 'Connecting') : text('正在准备回答', 'Preparing the answer')
+  return <div className="qa-answer qa-stream" data-phase={phase}>
+    <div className="qa-stream-status" role="status"><i className="qa-live-dot" />{status}</div>
+    {receipt && <SearchSources receipt={receipt} onEvidence={onEvidence} />}
+    {reasoning && <details open={reasoningOpen} onToggle={event => onReasoningOpen(event.currentTarget.open)} className="qa-reasoning">
+      <summary>{text('模型分析过程', 'Model reasoning')}</summary><pre aria-live="off">{reasoning}</pre>
+    </details>}
+    {draft && <div className="qa-draft-text" aria-live="off">{draft}<span className="qa-caret" /></div>}
+    {draft && <small className="qa-draft-label">{text('草稿 · 正在等待引用校验', 'Draft · awaiting source checks')}</small>}
   </div>
 }

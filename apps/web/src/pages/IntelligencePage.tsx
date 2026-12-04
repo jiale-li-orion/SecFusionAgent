@@ -1,7 +1,8 @@
+import { retainedDocumentTitle } from '../lib/retainedTitle'
 import { DevelopingField } from '../components/ui/developing-field'
 import { IntelligenceHome, type IntelligenceChannel } from '../components/intelligence/IntelligenceHome'
 import '../components/intelligence/intelligence.css'
-import { useDeferredValue, useState } from 'react'
+import { useDeferredValue, useLayoutEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import {
@@ -40,6 +41,13 @@ export function IntelligencePage() {
   const [params, setParams] = useSearchParams()
   const originSpace = params.get('from')
   const worldRef = params.get('worldRef')
+  const savedWorld = new URLSearchParams(params.get('world') ?? '')
+  const worldReturn = new URLSearchParams()
+  if (worldRef) worldReturn.set('story', worldRef)
+  for (const key of ['view', 'source', 'story', 'hot']) {
+    const value = savedWorld.get(key)
+    if (value) worldReturn.set(key, value)
+  }
   const paramQuery = params.get('q') ?? ''
   const paramCve = params.get('cve') ?? ''
   const paramObject = params.get('object') ?? ''
@@ -48,7 +56,12 @@ export function IntelligencePage() {
   const paramView = params.get('view')
   const channel: IntelligenceChannel = ['following', 'events', 'library'].includes(params.get('channel') ?? '') ? params.get('channel') as IntelligenceChannel : 'recommended'
   const hasSelection = Boolean(paramObject || paramIncident || paramCve || paramEvidence)
-  function destination(values: Record<string, string>) { return { channel, ...Object.fromEntries(['category', 'librarySource', 'subject', 'libraryQuery', 'libraryOffset', 'libraryAsOf'].flatMap(key => params.get(key) ? [[key, params.get(key)!]] : [])), ...values } }
+  const libraryParams = Object.fromEntries(
+    ['category', 'librarySource', 'subject', 'libraryQuery', 'libraryOffset', 'libraryAsOf'].flatMap(key => params.has(key) ? [[key, params.get(key)!]] : []),
+  )
+  function destination(values: Record<string, string>) {
+    return { channel, ...libraryParams, ...Object.fromEntries(['from', 'worldRef', 'world'].flatMap(key => params.get(key) ? [[key, params.get(key)!]] : [])), ...values }
+  }
   const [inputOverride, setInputOverride] = useState<string | null>(null)
   const [searchError, setSearchError] = useState('')
   const [searchBusy, setSearchBusy] = useState(false)
@@ -56,9 +69,15 @@ export function IntelligencePage() {
   const deferredInput = useDeferredValue(input.trim())
   const evidenceRef = paramEvidence
   const readingMode: DossierView = ['graph', 'evidence', 'enrichment'].includes(paramView ?? '') ? paramView as DossierView : 'dossier'
-  const hotQuery = useQuery({ queryKey: ['world-hot-intelligence'], queryFn: () => getHotWorld(64), refetchInterval: 20_000 })
-  const incidentListQuery = useQuery({ queryKey: ['incident-index'], queryFn: () => listIncidents(16), staleTime: 20_000 })
-  const candidateQuery = useQuery({ queryKey: ['world-incident-candidates', 32], queryFn: () => getWorldIncidentCandidates(32), staleTime: 20_000 })
+  const eventIndexVisible = !hasSelection && channel === 'events'
+  const needsHotFallback = Boolean(paramCve && !paramObject && !paramIncident && !params.get('hot'))
+  const showWatch = !hasSelection && (channel === 'recommended' || channel === 'following')
+  useLayoutEffect(() => {
+    if ((paramObject || paramCve || paramIncident) && !window.location.hash) window.scrollTo({ top: 0, behavior: 'instant' })
+  }, [paramObject, paramCve, paramIncident])
+  const hotQuery = useQuery({ queryKey: ['world-hot-intelligence'], queryFn: () => getHotWorld(64), enabled: needsHotFallback || showWatch, staleTime: 30_000 })
+  const incidentListQuery = useQuery({ queryKey: ['incident-index'], queryFn: () => listIncidents(16), enabled: eventIndexVisible, staleTime: 20_000 })
+  const candidateQuery = useQuery({ queryKey: ['world-incident-candidates', 32], queryFn: () => getWorldIncidentCandidates(32), enabled: eventIndexVisible, staleTime: 20_000 })
   const objectSearchQuery = useQuery({
     queryKey: ['intelligence-search', deferredInput],
     queryFn: () => searchIntelligence(deferredInput, 12),
@@ -105,7 +124,11 @@ export function IntelligencePage() {
     staleTime: 30_000,
   })
   const incident = incidentQuery.data
-  const displayName = documentQuery.data?.current_revision?.title ?? [obj?.properties.display_name, obj?.properties.title, obj?.properties.full_name, obj?.properties.name, obj?.properties.ip].find((v) => typeof v === 'string' && v)
+  const document = documentQuery.data
+  const retainedTitle = document?.current_revision?.title
+    ? retainedDocumentTitle(document.current_revision.title, document.source_id, document.source_excerpt)
+    : undefined
+  const displayName = retainedTitle ?? [obj?.properties.display_name, obj?.properties.title, obj?.properties.full_name, obj?.properties.name, obj?.properties.ip].find((v) => typeof v === 'string' && v)
   const headline = presentationTitle(incident
     ? (typeof incident.incident.watch_state.title === 'string' ? incident.incident.watch_state.title : incident.incident.current_summary) || humanize(incident.incident.incident_type)
     : (typeof displayName === 'string' && displayName) || obj?.external_identifiers.cve?.[0] || obj?.canonical_key || selectedCve || selectedObjectId || text('选择一个对象', 'SELECT AN OBJECT'))
@@ -228,9 +251,9 @@ export function IntelligencePage() {
         </form>}
       </header>
 
-      {originSpace === 'world' && worldRef && <div className="dossier-return-link"><Button variant="ghost" size="sm" onClick={() => navigate('/')}><ArrowLeft size={14}/>{text('返回世界', 'Back to world')}</Button></div>}
+      {originSpace === 'world' && worldRef && <div className="dossier-return-link"><Button variant="ghost" size="sm" onClick={() => navigate({ pathname: '/', search: worldReturn.toString() })}><ArrowLeft size={14}/>{text('返回世界', 'Back to world')}</Button></div>}
 
-      {!hasSelection && <IntelligenceHome channel={channel} onChannel={next => { setInputOverride(null); setParams({ channel: next }) }} onOpen={(objectId, evidence) => { setInputOverride(null); setParams(destination({ object: objectId, ...(evidence ? { evidence } : {}) })) }}
+      {!hasSelection && <IntelligenceHome channel={channel} onChannel={next => { setInputOverride(null); setParams({ channel: next, ...libraryParams }) }} onOpen={(objectId, evidence) => { setInputOverride(null); setParams(destination({ object: objectId, ...(evidence ? { evidence } : {}) })) }}
         stories={entryQuery.data?.items ?? []} hot={hotQuery.data?.items ?? []} hotTotal={hotQuery.data?.resident_total ?? 0} candidates={candidateQuery.data?.items ?? []} candidateTotal={candidateQuery.data?.total ?? 0}
         loading={entryQuery.isPending} hotLoading={hotQuery.isPending} candidateLoading={candidateQuery.isPending} error={entryQuery.isError ? String(entryQuery.error.message) : null} hotError={hotQuery.isError ? String(hotQuery.error.message) : null} candidateError={candidateQuery.isError ? String(candidateQuery.error.message) : null}
         onSelect={item => { if (item.object_id) openSearchResult(item.object_id); else if (item.incident_id) setParams(destination({ incident: item.incident_id })) }} onHotSelect={item => setParams(destination({ cve: item.cve_id ?? item.external_object_id, hot: `${item.source_id}:${item.external_object_id}` }))} onCandidateSelect={item => navigate(`/?${new URLSearchParams({ view: 'stories', source: 'incidents', story: `candidate:${item.candidate_id}` })}`)}

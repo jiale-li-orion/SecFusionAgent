@@ -8,7 +8,9 @@ import { EvidenceOverlay } from '../components/investigations/CaseSurfaces'
 import { InvestigationIndex } from '../components/investigations/InvestigationIndex'
 import { InvestigationDetail } from '../components/investigations/InvestigationDetail'
 import { Button } from '../components/ui/button'
-import { eventState, mergeRuntimeEvents, type CaseStateFocus } from '../lib/investigationPresentation'
+import { decisionSearchReceipt } from '../lib/questionSources'
+import { decisionEvidenceRefs } from '../lib/decisionPresentation'
+import { eventState, isLiveInvestigation, mergeRuntimeEvents, type CaseStateFocus } from '../lib/investigationPresentation'
 import { useI18n } from '../lib/i18n'
 import '../components/investigations/research-workspace.css'
 
@@ -24,6 +26,7 @@ export function InvestigationsPage() {
     queryFn: ({ pageParam }) => listInvestigations(48, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => (page.has_more ? (page.next_cursor ?? undefined) : undefined),
+    enabled: !selectedCase,
     refetchInterval: 20_000,
   })
   const cases = useMemo(() => listQuery.data?.pages.flatMap((page) => page.items) ?? [], [listQuery.data?.pages])
@@ -31,7 +34,7 @@ export function InvestigationsPage() {
     queryKey: ['investigation', selectedCase],
     queryFn: () => getInvestigation(selectedCase!),
     enabled: Boolean(selectedCase),
-    refetchInterval: selectedCase ? 15_000 : false,
+    refetchInterval: query => isLiveInvestigation(query.state.data?.status) ? 15_000 : false,
   })
   const activity = useQuery({
     queryKey: ['investigation-activity', selectedCase],
@@ -46,8 +49,13 @@ export function InvestigationsPage() {
   )
   const streamState = connection?.caseId === selectedCase ? (connection?.state ?? 'connecting') : 'connecting'
 
+  const caseLive = isLiveInvestigation(detail.data?.status)
+  const decisionRefs = detail.data?.latest_decision ? decisionEvidenceRefs(detail.data.latest_decision) : []
+  const webSource = selectedEvidence?.startsWith('web-result:') && detail.data?.latest_decision ? decisionSearchReceipt(detail.data.latest_decision)?.sources.find(item => item.evidence_ref === selectedEvidence) : undefined
+  const citationNumber = selectedEvidence ? decisionRefs.indexOf(selectedEvidence) + 1 : 0
+
   useEffect(() => {
-    if (!selectedCase) return
+    if (!selectedCase || !caseLive) return
     const source = new EventSource(`/api/v1/investigations/${encodeURIComponent(selectedCase)}/events`)
     source.onopen = () => setConnection({ caseId: selectedCase, state: 'live' })
     const names = [
@@ -73,7 +81,9 @@ export function InvestigationsPage() {
           return existing.some((event) => event.event_id === item.event_id) ? current : { ...current, [selectedCase]: [...existing, item] }
         })
         void queryClient.invalidateQueries({ queryKey: ['investigation', selectedCase] })
-        void queryClient.invalidateQueries({ queryKey: ['investigations'] })
+        if (['completed', 'failed', 'canceled'].includes(item.event_type)) {
+          void queryClient.invalidateQueries({ queryKey: ['investigations'] })
+        }
       } catch {
         /* A malformed event must not close the remaining event stream. */
       }
@@ -84,7 +94,7 @@ export function InvestigationsPage() {
       names.forEach((name) => source.removeEventListener(name, onEvent as EventListener))
       source.close()
     }
-  }, [queryClient, selectedCase])
+  }, [caseLive, queryClient, selectedCase])
 
   function updateParams(values: Record<string, string | null>, replace = false) {
     setParams(
@@ -183,7 +193,7 @@ export function InvestigationsPage() {
       )}
       <AnimatePresence>
         {selectedEvidence && selectedCase && (
-          <EvidenceOverlay key={selectedEvidence} evidenceRef={selectedEvidence} onClose={() => updateParams({ evidence: null }, true)} />
+          <EvidenceOverlay key={selectedEvidence} evidenceRef={selectedEvidence} searchSource={webSource} citationNumber={citationNumber} onClose={() => updateParams({ evidence: null }, true)} />
         )}
       </AnimatePresence>
     </section>

@@ -26,6 +26,7 @@ import {
 } from '../../lib/api/investigations'
 import {
   displayUnknowns,
+  evidenceNeedRoleLabel,
   investigationStatusLabel,
   investigationStopMessage,
   runtimeActorLabel,
@@ -71,6 +72,7 @@ export function InvestigationDetail({
   const unknowns = displayUnknowns(item)
   const busy = ['submitted', 'queued', 'running', 'waiting_dependency'].includes(item.current_activity.task_status ?? '')
   const active = ['created', 'active', 'waiting'].includes(item.status)
+  const reportReady = view === 'report' && Boolean(item.latest_decision)
   const updated = new Date(item.updated_at).toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US', {
     month: 'short',
     day: 'numeric',
@@ -125,8 +127,8 @@ export function InvestigationDetail({
     },
   ]
   return (
-    <div className="research-detail" data-develop-scope>
-      <header className="research-detail-heading development-heading"><DevelopingField variant="research" className="heading-imprint imprint-research"/>
+    <div className="research-detail" data-develop-scope data-report={reportReady}>
+      <header className="research-detail-heading development-heading">{!reportReady && <DevelopingField variant="research" className="heading-imprint imprint-research"/>}
         <div className="research-detail-meta">
           <Badge variant="secondary" className={`research-status status-${item.status}`}>
             {investigationStatusLabel(item.status, text)}
@@ -169,7 +171,7 @@ export function InvestigationDetail({
           </Button>
         </div>
       )}
-      {item.status === 'waiting' && (
+      {item.status === 'waiting' && !reportReady && (
         <div className="research-notice">
           <History size={18} />
           <span>
@@ -199,7 +201,7 @@ export function InvestigationDetail({
         </TabsList>
         <TabsContent value="report">
           {item.latest_decision ? (
-            <InvestigationReport investigation={item} onEvidence={onEvidence} />
+            <InvestigationReport investigation={item} onEvidence={onEvidence} onOpenNeeds={() => onFocus('needs')} />
           ) : (
             <div className="research-report-pending">
               <FileText size={30} />
@@ -268,7 +270,7 @@ export function InvestigationDetail({
                     <small>{need.purpose}</small>
                     <details>
                       <summary>{text('证据要求', 'Evidence requirements')}</summary>
-                      <p>{need.required_source_roles.join(' · ') || '—'}</p>
+                      <p>{need.required_source_roles.map(role => evidenceNeedRoleLabel(role, need, item.goal, text)).join(' · ') || '—'}</p>
                       <small>
                         {text('优先级', 'Priority')} {need.priority} · {productTerm(need.status, text)}
                       </small>

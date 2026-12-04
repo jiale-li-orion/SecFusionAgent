@@ -1,8 +1,5 @@
-.intel-card-excerpt.public-brief-summary {
-  display: block;
-  -webkit-line-clamp: unset;
-  overflow: visible;
-  font-size: 16px;
-  line-height: 1.85;
-  text-wrap: pretty;
-}
+.public-briefings .intel-feed-card { border-bottom: 1px solid var(--ui-border); }
+.public-briefings .intel-feed-card:first-of-type { padding-top: 18px; }
+.public-briefings .intel-feed-card:first-of-type h2 { max-width: 32em; margin: 12px 0; font-size: clamp(23px, 2.25vw, 34px); line-height: 1.4; }
+.public-briefings .intel-card-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: 16px; line-height: 1.7; }
+.public-briefings .intel-feed-card footer a { color: var(--evidence-accent); font-size: 14px; text-decoration: underline; text-underline-offset: 3px; }

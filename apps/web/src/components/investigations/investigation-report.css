@@ -1,49 +1,98 @@
-.investigation-report { container:case-report / inline-size; min-width:0; color:var(--ink); background:#fdfcf8; border:1px solid var(--line); border-radius:2px; border-color:transparent; box-shadow:inset 3px 0 0 #b9a887; }
-.investigation-report h2,.investigation-report p { margin:0; }
-.report-masthead { display:flex; align-items:flex-start; justify-content:space-between; gap:24px; padding:32px 42px 18px; }
-.report-masthead small { display:flex; align-items:center; gap:7px; color:#83785f; font-size:12px; font-weight:500; }
-.report-masthead h2 { margin-top:16px; font-size:clamp(21px,2vw,27px); line-height:1.5; font-weight:700; letter-spacing:-.035em; overflow-wrap:anywhere; }
-.report-masthead>span { display:inline-flex; align-items:center; gap:7px; flex:none; margin-top:2px; color:#518775; font-size:12px; }
-.report-byline { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px 24px; padding:0 42px 24px; border-bottom:1px solid var(--line); color:var(--muted); font-size:12px; }
-.report-body { padding:32px 42px 38px; }
-.report-paragraph+.report-paragraph { margin-top:28px; }
-.report-paragraph p { font-size:16px; line-height:1.95; overflow-wrap:anywhere; }
-.report-paragraph:first-of-type p { font-weight:500; }
-.report-finding-label { display:block; margin-bottom:10px; color:#7a86a0; font-size:12px; }
-.report-evidence { display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin-top:13px; }
-.report-evidence>[data-slot=button] { height:28px; color:#61786b; font-size:12px; padding-inline:9px; border-color:transparent; background:transparent; text-decoration:underline; text-underline-offset:4px; }
-.investigation-report .report-archive-note { margin-bottom:27px; padding:13px 16px; border-left:2px solid #b6c6ed; background:#f4f0e6; color:#746a56; font-size:12px; line-height:1.8; border-left-color:#b8aa8a; }
-.report-empty { color:var(--muted); font-size:14px; line-height:1.8; }
-.report-boundary { margin-top:30px; padding-top:24px; border-top:1px solid var(--line); }
-.report-boundary h3 { margin:0 0 14px; font-size:16px; font-weight:600; }
-.report-boundary p { color:#637087; font-size:14px; line-height:1.9; }
-.report-boundary p+p { margin-top:12px; }
-.report-audit,.report-sources { padding:0 42px; border-top:1px solid var(--line); }
-.report-audit>summary,.report-sources>summary { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:22px 0; cursor:pointer; color:#66738b; font-size:13px; }
-.report-audit>summary:after,.report-sources>summary:after { content:'+'; color:#929aac; margin-left:auto; }
-.report-audit[open]>summary:after,.report-sources[open]>summary:after { content:'−'; }
-.report-audit>summary span,.report-sources>summary span { color:#8f9ab0; font-size:var(--type-meta); }
-.report-audit .decision-report { border-top:1px solid var(--line); padding-bottom:24px; color:var(--ink); }
-.report-audit .decision-report-conclusions article p { color:var(--ink); }
-.report-sources>div { padding:0 0 20px; }
-.report-sources .qa-source-citation { width:100%; display:flex; align-items:center; gap:15px; padding:17px 0; text-align:left; border-bottom:1px solid var(--line); }
-.report-sources .qa-citation-index { flex:none; color:#9ca5b7; font-size:12px; }
-.report-sources .qa-citation-content { flex:1; min-width:0; display:grid; gap:6px; }
-.report-sources .qa-citation-content strong { font-size:14px; font-weight:500; overflow-wrap:anywhere; }
-.report-sources .qa-citation-content small { font-size:12px; color:var(--muted); }
-.report-sources .qa-source-citation>svg { flex:none; color:#95a2bb; }
-@container case-report (max-width:650px) {
- .report-masthead { padding:25px 24px 16px; flex-wrap:wrap; gap:14px; }
- .report-masthead>span { display:none; }
- .report-byline { padding:0 24px 21px; }
- .report-body { padding:26px 24px 30px; }
- .report-audit,.report-sources { padding:0 24px; }
+.investigation-report {
+  --report-gutter: clamp(16px, 4vw, 40px);
+  max-width: 900px;
+  min-width: 0;
+  margin:0;
+  border: 1px solid #d8e0eb;
+  border-radius: 8px;
+  color: var(--evidence-ink);
+  background: var(--evidence-paper);
 }
-@container case-report (max-width:400px) {
- .report-masthead { padding:23px 19px 15px; }
- .report-masthead h2 { font-size:21px; }
- .report-byline { padding:0 19px 19px; font-size:var(--type-meta); }
- .report-body { padding:24px 19px 28px; }
- .report-paragraph p { font-size:15px; line-height:1.9; }
- .report-audit,.report-sources { padding:0 19px; }
+.report-masthead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding: 24px var(--report-gutter) 0;
+}
+.report-masthead h2 { margin: 0; font-size: 18px; font-weight: 650; overflow-wrap: anywhere; }
+.report-status { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: #16634f; }
+.investigation-report[data-outcome='partial'] .report-status { color:var(--evidence-accent); }
+.report-status[data-insufficient='true'] { color: #80520f; }
+.report-status svg { flex: none; }
+
+.report-body { padding: 16px var(--report-gutter) 24px; }
+.report-body :is(p, h3) { margin: 0; overflow-wrap: anywhere; }
+.report-summary { padding: 0 0 24px; border-bottom: 1px solid #d8e0eb; }
+.report-summary p { font-size: clamp(20px, 2.1vw, 24px); line-height: 1.45; font-weight: 650; }
+.report-paragraph,.report-limits,.report-boundary { margin-top: 24px; }
+.report-paragraph p,
+.report-boundary p,
+.report-limits p { font-size: 18px; line-height: 1.6; }
+.report-finding-label,
+.report-boundary h3,
+.report-limits h3 { display: block; margin-bottom: 8px; font-size: 14px; font-weight: 650; color: var(--evidence-muted); }
+.report-limits h3:not(:first-child) { margin-top: 16px; }
+.report-boundary { padding-top: 16px; border-top: 1px solid #d8e0eb; }
+.report-boundary p+p { margin-top: 8px; }
+.report-evidence { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.report-citation {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid #c7d4f6;
+  border-radius: 4px;
+  color: var(--evidence-accent);
+  background: #f4f7ff;
+  font-size: 14px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.report-citation:hover { text-decoration: underline; text-underline-offset: 3px; }
+.report-citation:focus-visible { outline: 2px solid var(--evidence-accent); outline-offset: 2px; }
+.report-citation span { font-variant-numeric: tabular-nums; font-weight: 650; }
+.report-empty { color: var(--evidence-muted); }
+.report-audit,.report-sources { padding-inline: var(--report-gutter); border-top: 1px solid #d8e0eb; }
+.report-audit>summary,.report-sources>summary { display: flex; gap: 8px; padding-block: 16px; cursor: pointer; color: var(--evidence-muted); font-size: 14px; }
+.report-audit>summary::after,.report-sources>summary::after { content: '+'; margin-left: auto; }
+.report-audit[open]>summary::after,.report-sources[open]>summary::after { content: '−'; }
+.report-audit-date { color: var(--evidence-muted); font-size: 14px; }
+.report-audit .decision-report { padding-bottom: 24px; }
+.report-sources>div { padding-bottom: 16px; }
+.report-sources .qa-source-citation { width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px 0; text-align: left; border-bottom: 1px solid #d8e0eb; }
+.report-sources .qa-citation-index { color: var(--evidence-accent); }
+.report-sources .qa-citation-content { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.report-sources .qa-citation-content strong { font-size: 14px; overflow-wrap: anywhere; }
+.report-sources .qa-citation-content small { font-size: 14px; color: var(--evidence-muted); }
+@media (max-width: 650px) {
+  .report-paragraph p,.report-boundary p,.report-limits p { font-size: 16px; }
+  .report-citation { min-height: 44px; }
+}
+
+.report-summary-preview {
+  display:-webkit-box;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:4;
+  overflow:hidden;
+}
+.report-summary-preview[data-expanded='true'] { display:block; }
+.report-summary-toggle { min-height:44px; padding:6px 0; color:var(--evidence-accent); font-size:14px; text-align:left; }
+.report-summary-toggle:hover { text-decoration:underline; text-underline-offset:3px; }
+
+.report-open-need { padding:14px var(--report-gutter); background:#fff8e8; border-bottom:1px solid #eadab5; border-radius:7px 7px 0 0; color:#553d16; }
+.report-open-need>div { display:flex; align-items:baseline; flex-wrap:wrap; justify-content:space-between; gap:4px 14px; }
+.report-open-need h2 { margin:0; font-size:17px; font-weight:650; }
+.report-open-need button { color:#69470e; font-size:14px; text-decoration:underline; text-underline-offset:3px; min-height:32px; }
+.report-open-need strong { display:block; margin:4px 0; font-size:15px; }
+.report-open-need p { margin:2px 0 0; font-size:15px; line-height:1.55; overflow-wrap:anywhere; }
+.report-revision { color:var(--evidence-muted); font-size:14px; }
+.investigation-report[data-open-need='true'] .report-summary-preview:not([data-expanded='true']) { -webkit-line-clamp:2; }
+.investigation-report[data-open-need='true'] .report-masthead { padding-top:16px; }
+.investigation-report[data-open-need='true'] .report-body { padding-top:10px; }
+@media (max-width:650px) {
+  .report-open-need button { min-height:44px; }
 }

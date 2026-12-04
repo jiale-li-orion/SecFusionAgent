@@ -12,3 +12,5 @@ python3 scripts/subset-ui-fonts.py --check
 ```
 
 Run from `apps/web`; the script resolves output paths independently of the current directory. It preserves source naming/license metadata and timestamps, retains layout features, and removes hints. `--check` verifies both bundled fonts cover the common Han set and all current static UI Han characters without needing the source OTFs.
+
+The product prefers locally installed Chinese system fonts. When these are absent, the `reading/` faces load the common interface characters and only the additional Unicode ranges used on the page. Regenerate the checked-in WOFF2 assets and CSS from these licensed masters with `python scripts/build-reading-fonts.py` from `apps/web`. The Manrope variable font retains its weight axis in WOFF2.

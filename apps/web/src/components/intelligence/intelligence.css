@@ -223,6 +223,39 @@
   font-size: 12px;
 }
 
+.intel-feed-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 18px 0 14px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.intel-feed-title h2 {
+  margin: 0;
+  color: var(--ui-foreground);
+  font-size: clamp(20px, 2vw, 26px);
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.intel-feed-title p {
+  margin: 4px 0 0;
+  color: var(--ui-muted-foreground);
+  font-size: 13px;
+}
+
+.intel-feed-title .intel-feed-status-error { color: var(--ui-destructive); }
+.intel-feed-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.intel-feed-controls .ui-button { min-height: 44px; }
+.intel-period-label { color: var(--ui-muted-foreground); font-weight: 400; }
+
+@media (max-width: 600px) {
+  .intel-feed-title { flex-basis: 100%; }
+}
+
 .intel-feed-card {
   position: relative;
   padding:24px 0;

@@ -1,3 +1,5 @@
+import { questionFrames } from './questionFrames'
+import { searchReceipt, type SearchReceipt } from '../questionSources'
 import { productFetch, productHeaders } from './request'
 
 const pendingQuestionKeys = new Map<string, string>()
@@ -130,8 +132,10 @@ export async function getInvestigationActivity(caseId: string): Promise<{ case_i
   return response.json()
 }
 
-export async function askQuestion(input: {
+type QuestionInput = {
   question: string
+  webSearchQuery?: string
+  uiLocale?: 'zh' | 'en'
   cveId?: string
   objectId?: string
   sessionId?: string
@@ -145,9 +149,13 @@ export async function askQuestion(input: {
   agentTurns?: number
   toolCalls?: number
   idempotencyKey?: string
-}): Promise<QuestionResult> {
-  const payload = {
+}
+
+function questionPayload(input: QuestionInput) {
+  return {
     question: input.question,
+    web_search_query: input.webSearchQuery || undefined,
+    ui_locale: input.uiLocale,
     cve_id: input.cveId || undefined,
     object_id: input.objectId || undefined,
     session_id: input.sessionId || undefined,
@@ -161,6 +169,10 @@ export async function askQuestion(input: {
     agent_turns: input.agentTurns ?? 8,
     tool_calls: input.toolCalls ?? 12,
   }
+}
+
+export async function askQuestion(input: QuestionInput): Promise<QuestionResult> {
+  const payload = questionPayload(input)
   const fingerprint = JSON.stringify(payload)
   const key = input.idempotencyKey ?? pendingKey(pendingQuestionKeys, fingerprint)
   const response = await productFetch('/api/v1/questions', {
@@ -179,30 +191,29 @@ export async function askQuestion(input: {
   return body as QuestionResult
 }
 
+export type QuestionReceipt = { status: 'completed'; result: QuestionResult } | { status: 'pending' | 'failed'; result: null }
+
+export async function getQuestionReceipt(key: string, signal?: AbortSignal): Promise<QuestionReceipt | null> {
+  const response = await productFetch('/api/v1/questions/receipt', { headers: productHeaders({ 'Idempotency-Key': key }), cache: 'no-store', signal })
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error(`Question receipt unavailable (${response.status})`)
+  const receipt = await response.json() as QuestionReceipt
+  if (receipt.status === 'completed' && receipt.result?.session_id && Number.isInteger(receipt.result.turn_index)) return receipt
+  if (receipt.status === 'pending' || receipt.status === 'failed') return receipt
+  throw new Error('Invalid saved question receipt')
+}
+
 export type QuestionStreamEvent =
   | { event: 'status'; phase: string; request_id: string }
   | { event: 'model_delta'; kind: 'content' | 'reasoning'; text: string }
+  | { event: 'retrieval'; receipt: SearchReceipt }
   | { event: 'result'; result: QuestionResult }
 
 export async function streamQuestion(
   input: Parameters<typeof askQuestion>[0],
   options: { includeReasoning: boolean; onEvent: (event: QuestionStreamEvent) => void; signal?: AbortSignal },
 ): Promise<QuestionResult> {
-  const payload = {
-    question: input.question,
-    cve_id: input.cveId || undefined,
-    object_id: input.objectId || undefined,
-    session_id: input.sessionId || undefined,
-    task_kind: input.taskKind,
-    required_source_roles: input.requiredSourceRoles ?? [],
-    priority: input.priority ?? 50,
-    interactive_timeout_seconds: input.interactiveTimeoutSeconds ?? 5,
-    retrieval_limit: input.retrievalLimit ?? 8,
-    allow_wait: input.allowWait ?? true,
-    investigation_timeout_seconds: input.investigationTimeoutSeconds ?? 300,
-    agent_turns: input.agentTurns ?? 8,
-    tool_calls: input.toolCalls ?? 12,
-  }
+  const payload = questionPayload(input)
   const fingerprint = JSON.stringify(payload)
   const key = input.idempotencyKey ?? pendingKey(pendingQuestionKeys, fingerprint)
   const response = await productFetch('/api/v1/questions/stream', {
@@ -219,44 +230,34 @@ export async function streamQuestion(
     if (body?.code === 'idempotency_conflict' && String(body?.detail).includes('original command failed')) pendingQuestionKeys.delete(fingerprint)
     throw new Error(String(body?.detail ?? body?.title ?? `Question stream failed (${response.status})`))
   }
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let result: QuestionResult | null = null
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    buffer = buffer.replaceAll('\r\n', '\n')
-    let boundary = buffer.indexOf('\n\n')
-    while (boundary >= 0) {
-      const frame = buffer.slice(0, boundary)
-      buffer = buffer.slice(boundary + 2)
-      const name = frame.split('\n').find(line => line.startsWith('event: '))?.slice(7)
-      const raw = frame.split('\n').filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('\n')
-      if (name && raw) {
-        const data = JSON.parse(raw)
-        if (name === 'error') {
-          // An SSE error is terminal: the server has closed this command, so a retry needs a fresh key.
-          pendingQuestionKeys.delete(fingerprint)
-          throw Object.assign(new Error(String(data.message ?? data.code ?? 'Question failed')), {
-            code: String(data.code ?? 'question_failed'),
-            runId: typeof data.context?.run_id === 'string' ? data.context.run_id : null,
-          })
-        }
-        if (name === 'status') options.onEvent({ event: 'status', phase: String(data.phase), request_id: String(data.request_id) })
-        if (name === 'model_delta') options.onEvent({ event: 'model_delta', kind: data.kind, text: String(data.text) })
-        if (name === 'result') {
-          result = data as QuestionResult
-          options.onEvent({ event: 'result', result })
-        }
-      }
-      boundary = buffer.indexOf('\n\n')
+  for await (const frame of questionFrames(response.body, options.signal)) {
+    if (!['status', 'retrieval', 'model_delta', 'result', 'error'].includes(frame.name)) continue
+    const data = JSON.parse(frame.data)
+    if (frame.name === 'error') {
+      // A terminal rejection closes the command; a lost connection reuses its key.
+      pendingQuestionKeys.delete(fingerprint)
+      throw Object.assign(new Error(String(data.message ?? 'Question failed')), {
+        terminal: true, code: data.code, runId: typeof data.context?.run_id === 'string' ? data.context.run_id : null,
+      })
+    }
+    if (frame.name === 'status' && typeof data.phase === 'string') {
+      options.onEvent({ event: 'status', phase: data.phase, request_id: String(data.request_id ?? '') })
+    }
+    if (frame.name === 'retrieval') {
+      const receipt = searchReceipt(data)
+      if (receipt) options.onEvent({ event: 'retrieval', receipt })
+    }
+    if (frame.name === 'model_delta' && ['reasoning', 'content'].includes(data.kind) && typeof data.text === 'string') {
+      options.onEvent({ event: 'model_delta', kind: data.kind, text: data.text })
+    }
+    if (frame.name === 'result' && typeof data.session_id === 'string' && Number.isInteger(data.turn_index)) {
+      const result = data as QuestionResult
+      pendingQuestionKeys.delete(fingerprint)
+      options.onEvent({ event: 'result', result })
+      return result
     }
   }
-  if (!result) throw new Error('Question stream ended without a result')
-  pendingQuestionKeys.delete(fingerprint)
-  return result
+  throw new Error('Question stream ended without a result')
 }
 
 export async function cancelInvestigation(caseId: string, revision: number, idempotencyKey?: string): Promise<InvestigationView> {
@@ -296,6 +297,7 @@ export type QuestionSessionTurn = {
 }
 
 export type QuestionSessionHistory = {
+  decisions?: Record<string, DecisionView>
   session_id: string
   turns: QuestionSessionTurn[]
   has_more: boolean
@@ -318,8 +320,9 @@ export async function listAccountConversations(limit = 20, signal?: AbortSignal,
   return response.json()
 }
 
-export async function getQuestionSession(sessionId: string, beforeTurn?: number, signal?: AbortSignal): Promise<QuestionSessionHistory> {
+export async function getQuestionSession(sessionId: string, beforeTurn?: number, signal?: AbortSignal, includeDecisions = false): Promise<QuestionSessionHistory> {
   const params = new URLSearchParams()
+  if (includeDecisions) params.set('include_decisions', 'true')
   if (beforeTurn) params.set('before_turn', String(beforeTurn))
   const suffix = params.size ? `?${params}` : ''
   const response = await productFetch(`/api/v1/questions/sessions/${encodeURIComponent(sessionId)}${suffix}`, { headers: productHeaders(), signal })

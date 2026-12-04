@@ -66,7 +66,7 @@ export function AgentsPage() {
   function selectTask(run: string) { const next = new URLSearchParams(params); next.set('run', run); setParams(next) }
   function inspectSkillRef(ref: string) { setSelectedSkillFamily(skillFamilyKeyFromRef(ref)); const next = new URLSearchParams(params); next.set('section', 'memory'); setParams(next) }
   function closeTask() { const next = new URLSearchParams(params); next.delete('run'); setParams(next) }
-  return <section className="ops-tasks-page" data-develop-scope>
+  return <section className="ops-tasks-page" data-detail={Boolean(selectedTask && !memoryOpen)} data-develop-scope>
     <header className="workspace-heading development-heading"><DevelopingField variant={memoryOpen ? "memory" : "runtime"} className="heading-imprint imprint-runtime"/><div><h1>{memoryOpen ? text('技能与经验', 'Skills & experience') : text('任务记录', 'Task records')}</h1><p>{text('查看任务进展、结果和执行中遇到的问题。', 'Review task progress, results and blockers.')}</p></div><Button variant="outline" onClick={() => void Promise.all([runtimeQuery.refetch(), taskArchive.refetch()])} disabled={runtimeQuery.isFetching || taskArchive.isFetching}><ArrowClockwise size={16} />{text('刷新', 'Refresh')}</Button></header>
     <div className="ops-task-sections"><Tabs value={memoryOpen ? 'memory' : 'tasks'} onValueChange={value => { const next = new URLSearchParams(params); if (value === 'memory') next.set('section', value); else next.delete('section'); setParams(next) }}><TabsList variant="line"><TabsTrigger value="tasks">{text('任务记录', 'Task records')}</TabsTrigger><TabsTrigger value="memory">{text('技能与经验', 'Skills & experience')}</TabsTrigger></TabsList></Tabs></div>
     {!memoryOpen && <>

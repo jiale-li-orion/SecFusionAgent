@@ -165,6 +165,7 @@ export type AgentTaskDetail = {
   model_attempts: Array<{
     model_request_id: string
     model_attempt_id: string
+    failure_code?: string | null
     purpose: string
     prompt_revision: string
     requested_model: string

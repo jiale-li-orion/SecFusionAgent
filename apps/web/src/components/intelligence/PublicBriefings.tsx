@@ -27,7 +27,7 @@ export function PublicBriefings() {
   const briefs = useQuery({ queryKey: ['public-intelligence-briefs'], queryFn: readBriefs, staleTime: 60_000, refetchInterval: 60_000 })
   if (briefs.isError) return <p className="intel-feed-error">{text('编研报告暂时无法读取。', 'Editorial reports are temporarily unavailable.')}<button onClick={() => void briefs.refetch()}>{text('重试', 'Retry')}</button></p>
   if (!briefs.data?.length) return null
-  return <section aria-label={text('情报编研', 'Intelligence reports')}>
+  return <section className="public-briefings" aria-label={text('情报编研', 'Intelligence reports')}>
     <div className="intel-stream-label"><span>{text('情报编研', 'Intelligence reports')}</span><small>{text('事实 · 分析 · 来源', 'Facts · Analysis · Sources')}</small></div>
     {briefs.data.map(brief => <article key={brief.brief_id} className="intel-feed-card">
       <div className="intel-card-meta"><span>{brief.topic}</span><span>{brief.window_start ? text('时段简报', 'Period briefing') : text('专题报告', 'Research brief')}</span></div>

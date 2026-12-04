@@ -30,6 +30,7 @@ export function WorldPage() {
   const changes = useQuery({ queryKey: ['world-knowledge-changes'], queryFn: () => getWorldKnowledgeChanges(6), refetchInterval: 15_000 })
   const hotStory = hot.data ? projectHot(hot.data) : null
   const hotStories = [...(hotPage === 0 ? featured : []), ...(workingSet.data?.items ?? []).map(projectHot)]
+  if (hotStory && !hotStories.some(story => story.story_id === hotStory.story_id)) hotStories.push(hotStory)
   const stories = [...new Map([ ...(query.data?.items ?? []), ...hotStories, ...(candidateSet.data?.items ?? []).map(projectCandidate) ].map(story => [story.story_id, story])).values()]
   if (hotStory && !stories.some(s => s.story_id === hotStory.story_id)) stories.push(hotStory)
 
@@ -47,7 +48,13 @@ export function WorldPage() {
     setParams(next, { replace: true })
   }
   function open(story: WorldStory) {
-    const context = { from: 'world', worldRef: story.story_id }
+    const world = new URLSearchParams()
+    for (const key of ['view', 'source', 'hot']) {
+      const value = params.get(key)
+      if (value) world.set(key, value)
+    }
+    world.set('story', story.story_id)
+    const context = { from: 'world', worldRef: story.story_id, world: world.toString() }
     if (story.incident_id) navigate(`/intelligence?${new URLSearchParams({ ...context, incident: story.incident_id })}`)
     else if (story.object_id) navigate(`/intelligence?${new URLSearchParams({ ...context, object: story.object_id })}`)
     else if (story.kind === 'HotVulnerability') navigate(`/intelligence?${new URLSearchParams({ ...context, cve: String(story.facts.cve_id ?? story.facts.external_object_id), hot: story.story_id.slice(4) })}`)

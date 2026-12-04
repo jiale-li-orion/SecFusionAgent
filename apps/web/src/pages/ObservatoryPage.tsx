@@ -1,10 +1,11 @@
 import { DevelopingField } from '../components/ui/developing-field'
+import { WindowActivity } from '../components/observatory/WindowActivity'
 import { ObservatoryPulse } from '../components/observatory/ObservatoryPulse'
 import { Button } from '../components/ui/button'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { RefreshCw, TriangleAlert } from '../components/ui/icons'
-import { getAgentRuntime, getSystemOverview, getWorldOverview } from '../lib/api'
+import { getAgentRuntime, getObservatoryActivity, getSystemOverview, getWorldOverview } from '../lib/api'
 import { LiveObservatory } from '../components/observatory/ObservatoryLive'
 import { observatoryWindows, type ObservatoryWindow } from '../lib/observatoryPresentation'
 import { useI18n } from '../lib/i18n'
@@ -14,11 +15,19 @@ export function ObservatoryPage() {
   const auth = useAuth()
   const { text } = useI18n()
   const [windowKey, setWindowKey] = useState<ObservatoryWindow>('24h')
+  const accountKey = auth.user?.id ?? 'public'
+  const activityQuery = useQuery({
+    queryKey: ['observatory-activity', windowKey, accountKey],
+    queryFn: ({ signal }) => getObservatoryActivity(windowKey, signal),
+    enabled: !auth.loading,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+  })
   const worldQuery = useQuery({ queryKey: ['world-overview'], queryFn: getWorldOverview, staleTime: 15_000, refetchInterval: 30_000 })
-  const agentsQuery = useQuery({ queryKey: ['agent-runtime'], queryFn: getAgentRuntime, enabled: auth.authenticated, staleTime: 10_000, refetchInterval: 15_000 })
+  const agentsQuery = useQuery({ queryKey: ['agent-runtime', accountKey], queryFn: getAgentRuntime, enabled: auth.authenticated, staleTime: 10_000, refetchInterval: 15_000 })
   const systemQuery = useQuery({ queryKey: ['observatory-system'], queryFn: getSystemOverview, refetchInterval: 15_000 })
-  const refresh = () => void Promise.all([worldQuery.refetch(), ...(auth.authenticated ? [agentsQuery.refetch()] : []), systemQuery.refetch()])
-  const fetching = worldQuery.isFetching || agentsQuery.isFetching || systemQuery.isFetching
+  const refresh = () => void Promise.all([activityQuery.refetch(), worldQuery.refetch(), ...(auth.authenticated ? [agentsQuery.refetch()] : []), systemQuery.refetch()])
+  const fetching = activityQuery.isFetching || worldQuery.isFetching || agentsQuery.isFetching || systemQuery.isFetching
   return (
     <section className="observatory-space studio-observatory observatory-page observatory-live" data-develop-scope>
       <header className="observatory-page-header development-heading"><DevelopingField variant="observatory" className="heading-imprint"/><div><h1>{text('数据与服务', 'Data & services')}</h1><p>{text('来源健康、数据变化与服务运行状态。', 'Source health, data activity, and service status.')}</p></div>
@@ -32,8 +41,9 @@ export function ObservatoryPage() {
             <button onClick={refresh}>{text('重新读取', 'RETRY')}</button>
           </div>
         )}
+        <WindowActivity activity={activityQuery.data} failed={activityQuery.isError} />
         <ObservatoryPulse world={worldQuery.data ?? null} windowKey={windowKey} failed={worldQuery.isError} />
-        <LiveObservatory world={worldQuery.data ?? null} agents={agentsQuery.data ?? null} system={systemQuery.data ?? null} failures={{ world: worldQuery.isError, agents: agentsQuery.isError, system: systemQuery.isError }} windowKey={windowKey} />
+        <LiveObservatory world={worldQuery.data ?? null} agents={auth.authenticated ? agentsQuery.data ?? null : null} system={systemQuery.data ?? null} failures={{ world: worldQuery.isError, agents: agentsQuery.isError, system: systemQuery.isError }} windowKey={windowKey} />
       </div>
     </section>
   )

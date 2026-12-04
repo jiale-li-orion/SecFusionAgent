@@ -180,9 +180,18 @@ export async function getVulnerability(cveId: string): Promise<KnowledgeObject> 
   return response.json() as Promise<KnowledgeObject>
 }
 
+export class EvidenceReadError extends Error {
+  readonly status: number
+
+  constructor(status: number) {
+    super(`Evidence read failed (${status})`)
+    this.status = status
+  }
+}
+
 export async function getEvidence(evidenceRef: string): Promise<EvidenceDetail> {
   const response = await fetch(`/api/v1/evidence/${encodeURIComponent(evidenceRef)}`)
-  if (!response.ok) throw new Error(response.status === 404 ? 'Evidence not found' : `Evidence read failed (${response.status})`)
+  if (!response.ok) throw new EvidenceReadError(response.status)
   return response.json() as Promise<EvidenceDetail>
 }
 

@@ -15,7 +15,7 @@ import { Item, ItemContent } from '../ui/item'
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem } from '../ui/dropdown-menu'
 import { ChevronDown } from '../ui/icons'
 import { Button } from '../ui/button'
-import { dateLabel, latestObservedAt, presentationTitle } from './feedPresentation'
+import { dateLabel, feedReadStatus, latestObservedAt, presentationTitle } from './feedPresentation'
 import { SourceIdentity } from '../ui/source-identity'
 import { readableObjectTitle } from '../../lib/source-identity'
 
@@ -47,9 +47,35 @@ export function PersonalizedIntelligence({ following = false, onOpen }: { follow
     {configured && <div className="intel-following-strip"><div><Bookmark size={17}/><strong>{text('我的关注', 'Your interests')}</strong><Link to="/workspace/profile"><Settings2 size={14}/>{text('管理', 'Manage')}</Link></div><div className="intel-interest-chips">{preferences.data?.keywords.map(keyword => <span key={keyword}>#{keyword}</span>)}{preferences.data?.target_objects.map(obj => <span key={obj.object_id}><button onClick={() => onOpen(obj.object_id)}>{readableLabel(obj.label, text('关注对象', 'Followed object'))}</button><Link to={`${objectLink(obj.object_id)}&view=graph`} aria-label={text(`查看 ${obj.label} 的关联`, `Connections for ${obj.label}`)}>{text('关联', 'Connections')}</Link><button disabled={unfollow.isPending} aria-label={text(`取消关注 ${obj.label}`, `Unfollow ${obj.label}`)} onClick={() => unfollow.mutate(obj.object_id)}><X size={12}/></button></span>)}</div></div>}
     {!configured && <div className="intel-signin-row"><span>{text('选择关注，定制你的推荐', 'Choose your interests to personalize your feed')}</span><Button size="sm" asChild><Link to="/workspace/profile">{text('设置关注', 'Set interests')}</Link></Button></div>}
     {(!following || configured) && <>
-      <div className="intel-stream-label"><span>{following ? text('关注动态 · 按内容时间排序', 'Following · newest first') : text('为你推荐', 'Recommended for you')}</span><div className="flex items-center gap-2 text-xs"><span>{text('时间范围', 'Period')}</span><DropdownMenu><DropdownMenuTrigger asChild><Button variant="outline" size="sm" className="font-normal" aria-label={`${text('时间范围：', 'Period: ')}${windowLabel}`}>{windowLabel}<ChevronDown size={14}/></Button></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuRadioGroup value={window} onValueChange={value => { if (value === '30d' || value === 'all') setWindow(value) }}><DropdownMenuRadioItem value="30d">{text('最近 30 天', 'Last 30 days')}</DropdownMenuRadioItem><DropdownMenuRadioItem value="all">{text('包含更早', 'Include older')}</DropdownMenuRadioItem></DropdownMenuRadioGroup></DropdownMenuContent></DropdownMenu></div><button disabled={recommendations.isFetching} onClick={() => void recommendations.refetch()}><RefreshCw size={13} className={recommendations.isFetching ? 'intel-spinning' : ''}/>{text('刷新', 'Refresh')}</button></div>
-      {recommendations.isPending && <p className="intel-feed-empty" role="status">{text('正在查找相关情报…', 'Finding related intelligence…')}</p>}
-      {recommendations.isError && <p className="intel-feed-error" role="alert">{text('推荐读取失败，请刷新重试。', 'Recommendations could not be loaded. Refresh to retry.')}</p>}
+      <header className="intel-feed-heading">
+        <div className="intel-feed-title">
+          <h2>{following ? text('关注动态', 'Following') : text('为你推荐', 'Recommended for you')}</h2>
+          <p role="status" aria-atomic="true" className={recommendations.isError && !recommendations.isFetching ? 'intel-feed-status-error' : undefined}>
+            {feedReadStatus(recommendations, items.length, text)}
+            {following && recommendations.isSuccess && !recommendations.isFetching && text(' · 按内容时间排序', ' · Newest first')}
+          </p>
+        </div>
+        <div className="intel-feed-controls" role="group" aria-label={text('动态列表操作', 'Feed controls')}>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" aria-label={`${text('时间范围：', 'Period: ')}${windowLabel}`}>
+                <span className="intel-period-label">{text('时间范围', 'Period')}</span>
+                {windowLabel}<ChevronDown size={14} aria-hidden="true"/>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuRadioGroup value={window} onValueChange={value => { if (value === '30d' || value === 'all') setWindow(value) }}>
+                <DropdownMenuRadioItem value="30d">{text('最近 30 天', 'Last 30 days')}</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="all">{text('包含更早', 'Include older')}</DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <Button variant="default" disabled={recommendations.isFetching || recommendations.isPaused} onClick={() => void recommendations.refetch()}>
+            <RefreshCw size={16} aria-hidden="true" className={recommendations.isFetching && !recommendations.isFetchingNextPage ? 'motion-safe:animate-spin' : ''}/>
+            {recommendations.isFetching && !recommendations.isFetchingNextPage ? text('刷新中', 'Refreshing') : recommendations.isError && !recommendations.isFetchNextPageError ? text('重试', 'Retry') : text('刷新', 'Refresh')}
+          </Button>
+        </div>
+      </header>
       {!recommendations.isPending && !recommendations.isError && !items.length && <div className="intel-feed-empty"><Bookmark size={28}/><h3>{text('暂时没有匹配的情报', 'No matching intelligence yet')}</h3><p>{text('新的相关内容收录后会出现在这里。也可以调整你的关注。', 'New relevant material will appear here. You can also update your interests.')}</p><Link to="/workspace/profile">{text('管理关注', 'Manage interests')}</Link></div>}
       <div className="intel-reading-feed">{items.map(item => {
         const observed = item.activity_at ?? item.published_at ?? item.observed_at ?? latestObservedAt(item.evidence)
@@ -70,7 +96,7 @@ export function PersonalizedIntelligence({ following = false, onOpen }: { follow
           </ItemContent>
         </article></Item>
       })}</div>
-      {!recommendations.isPending && !recommendations.isError && recommendations.hasNextPage && <button className="intel-load-more" disabled={recommendations.isFetching} onClick={() => void recommendations.fetchNextPage()}>{text('继续阅读', 'Read more')}</button>}
+      {!recommendations.isPending && (!recommendations.isError || recommendations.isFetchNextPageError) && recommendations.hasNextPage && <button className="intel-load-more" disabled={recommendations.isFetching} onClick={() => void recommendations.fetchNextPage()}>{recommendations.isFetchNextPageError ? text('重试读取更多', 'Retry loading more') : text('继续阅读', 'Read more')}</button>}
     </>}
     {unfollow.isError && <p role="alert">{text('取消关注失败，请重试。', 'Could not unfollow. Please retry.')}</p>}
     {feedback.isError && <p className="intel-feed-error" role="alert">{text('反馈未保存，请重试。', 'Feedback was not saved. Please retry.')}</p>}

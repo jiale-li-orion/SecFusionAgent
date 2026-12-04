@@ -1,5 +1,8 @@
+import { conversationSteps, readerObjectText, stepLabel } from '../../lib/conversationPresentation'
+import { decisionSearchReceipt } from '../../lib/questionSources'
 import { productTerm } from '../../lib/productVocabulary'
 import { useMemo } from 'react'
+import { decisionEvidenceRefs, decisionOutcome, type OpenEvidence } from '../../lib/decisionPresentation'
 import { EvidenceCitation } from './EvidenceCitation'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronRight } from '../ui/icons'
@@ -11,11 +14,13 @@ import { investigationStopMessage, runtimeActorLabel, runtimeEventSummary, runti
 import { taskOutcome } from '../../lib/taskPresentation'
 
 
-export function AuditRail({ turn, failedRunId, tasks, taskLoading, taskReadFailed, onRetryTasks, caseId, caseStatus, caseEvents, caseActivityLoading, caseActivityFailed, onRetryActivity, streamConnected, onEvidence }: { turn: QuestionSessionTurn | null; failedRunId: string | null; tasks: AgentTaskDetail[]; taskLoading: boolean; taskReadFailed: boolean; onRetryTasks: () => void; caseId: string | null; caseStatus?: string; caseEvents: ProductRuntimeEvent[]; caseActivityLoading: boolean; caseActivityFailed: boolean; onRetryActivity: () => void; streamConnected: boolean; onEvidence: (ref: string) => void }) {
-  const { text } = useI18n()
-  const decision = useQuery({ queryKey: ['question-audit-decision', turn?.decision_ref], queryFn: () => getDecision(turn!.decision_ref!), enabled: Boolean(turn?.decision_ref), retry: false })
+export function AuditRail({ turn, failedRunId, tasks, taskLoading, taskReadFailed, onRetryTasks, caseId, caseStatus, caseEvents, caseActivityLoading, caseActivityFailed, onRetryActivity, streamConnected, onEvidence }: { turn: QuestionSessionTurn | null; failedRunId: string | null; tasks: AgentTaskDetail[]; taskLoading: boolean; taskReadFailed: boolean; onRetryTasks: () => void; caseId: string | null; caseStatus?: string; caseEvents: ProductRuntimeEvent[]; caseActivityLoading: boolean; caseActivityFailed: boolean; onRetryActivity: () => void; streamConnected: boolean; onEvidence: OpenEvidence }) {
+  const { text, language } = useI18n()
+  const decision = useQuery({ queryKey: ['question-turn-decision', turn?.decision_ref], queryFn: () => getDecision(turn!.decision_ref!), enabled: Boolean(turn?.decision_ref), staleTime: Infinity, retry: false })
   const finalDecision = decision.data
-  const refs = useMemo(() => finalDecision ? [...new Set([...finalDecision.citations.map(item => item.evidence_ref), ...finalDecision.conclusions.flatMap(item => item.evidence_refs)])] : [], [finalDecision])
+  const steps = conversationSteps(finalDecision)
+  const refs = useMemo(() => finalDecision ? decisionEvidenceRefs(finalDecision) : [], [finalDecision])
+  const searchSources = new Map(finalDecision ? decisionSearchReceipt(finalDecision)?.sources.map(item => [item.evidence_ref, item]) : [])
   const modelAttempts = tasks.flatMap(task => task.model_attempts.map(item => ({ ...item, role: task.task.role_id })))
   const failedTask = tasks.find(task => task.task.run_id === failedRunId)
   const contextCount = tasks.filter(task => task.context).length
@@ -26,7 +31,18 @@ export function AuditRail({ turn, failedRunId, tasks, taskLoading, taskReadFaile
     {(turn || failedRunId) && <>
       <details className="qa-audit-coordinate"><summary>{text('数据与运行坐标', 'Data and run coordinates')}</summary><small>{failedRunId ? 'TASK RUN' : 'WORLD REVISION'}</small><strong>{failedRunId ? text('未形成决策', 'NO DECISION') : turn?.knowledge_revision ?? '—'}</strong><span>{failedRunId ? `task-run:${failedRunId}` : turn?.context_id ?? (caseId ? `case:${caseId}` : turn?.request_id)}</span></details>
       {failedRunId && <div className="qa-audit-failure"><small>{text('停止原因', 'STOP REASON')}</small><strong>{failedTask?.task.stop_reason ? investigationStopMessage(failedTask.task.stop_reason, text) : taskLoading ? text('读取运行记录…', 'Loading run…') : text('运行记录不可用', 'Run record unavailable')}</strong></div>}
-      <section className="qa-audit-section"><h3>{text('结论引用', 'Citations')} <b>{refs.length}</b></h3>{refs.length ? refs.map((ref, index) => <EvidenceCitation key={ref} evidenceRef={ref} index={index} onOpen={onEvidence}/>) : <p>{text('本回合尚无可引用的最终结论。', 'No final citation yet for this turn.')}</p>}</section>
+      {steps.length > 0 && <section className="qa-audit-section"><h3>{text('本轮处理步骤', 'Steps for this turn')} <b>{steps.length}</b></h3>
+        <ol className="qa-conversation-steps">{steps.map((step, index) => <li key={index} className="qa-audit-row">
+          <strong>{index + 1}. {stepLabel(step.action, text)}</strong>
+          {step.summary && <p>{readerObjectText(step.summary, language)}</p>}
+          {step.observation && step.observation !== step.summary && <p><small>{text('观察结果', 'Observation')}</small> {readerObjectText(step.observation, language)}</p>}
+          {step.refs.length > 0 && <div className="qa-fragments">{step.refs.map((ref, i) => {
+            const position = refs.indexOf(ref), source = searchSources.get(ref)
+            return <button type="button" key={ref} onClick={() => onEvidence(ref, position >= 0 ? position + 1 : undefined, source)}>{position >= 0 ? text(`引用 [${position + 1}]`, `Citation [${position + 1}]`) : text(`依据 ${i + 1}`, `Evidence ${i + 1}`)}</button>
+          })}</div>}
+        </li>)}</ol>
+      </section>}
+      <section className="qa-audit-section"><h3>{text('结论引用', 'Citations')} <b>{refs.length}</b></h3>{refs.length ? refs.map((ref, index) => <EvidenceCitation key={ref} evidenceRef={ref} index={index} searchSource={searchSources.get(ref)} onOpen={onEvidence}/>) : <p>{finalDecision && decisionOutcome(finalDecision) === 'guidance' ? text('本回合提供通用说明。', 'This turn provides general guidance.') : decision.isLoading ? text('正在读取引用…', 'Loading citations…') : decision.isError ? <button className="qa-retry" onClick={() => void decision.refetch()}>{text('引用读取失败 · 重试', 'Citations failed · Retry')}</button> : text('本回合没有留存的来源引用。', 'This turn has no retained source citations.')}</p>}</section>
       <section className="qa-audit-section"><h3>{text('执行任务', 'Task runs')} <b>{tasks.length}</b></h3>
         {tasks.map(task => <Link className="qa-task-link" key={task.task.run_id} to={`/agents?run=${encodeURIComponent(task.task.run_id)}&from=questions`}>
           <span><small>{runtimeActorLabel(task.task.role_id, text)} · {productTerm(task.task.status, text)}</small><strong>{runtimeTaskLabel(task.task.task_kind, text)}</strong><em>{task.task.stop_reason && ['failed', 'blocked', 'timed_out'].includes(task.task.status) ? investigationStopMessage(task.task.stop_reason, text) : taskOutcome(task.task, text)}</em></span>

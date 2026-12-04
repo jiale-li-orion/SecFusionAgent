@@ -3056,12 +3056,12 @@
   display:block;
   z-index:191;
   left: auto;
-  width: min(560px,100%);
+  width: min(440px,100%);
   background: var(--ui-card);
   color: var(--ui-foreground);
   border-left: 1px solid var(--ui-border);
   backdrop-filter: none;
-  padding: 35px;
+  padding: 24px;
   overflow: auto;
   box-shadow: var(--ui-shadow-popover);
 }
@@ -3092,14 +3092,14 @@
   overflow-wrap: anywhere;
 }
 
-.overlay-head>[data-slot=button] { flex:none; margin-top:-7px; }
+.overlay-head>[data-slot=button] { flex:none; width:44px; height:44px; }
 .overlay-head .source-identity-name { font-size:17px; font-weight:600; }
 
 .trace-hero {
   display: flex;
   gap: 16px;
   align-items: flex-start;
-  padding: 30px 0;
+  padding: 22px 0;
 }
 .trace-hero>svg { flex:none; margin-top:3px; color:var(--ui-primary); }
 
@@ -3124,17 +3124,21 @@
   font-size: 12px;
   color: var(--ui-muted-foreground);
 }
-.trace-statement { padding:18px 0 18px 20px; border:0; border-left:2px solid #8c9f8b; border-radius:0; background:transparent; }
+.trace-statement { padding:18px 0 18px 20px; border:0; border-left:2px solid var(--evidence-accent); border-radius:0; background:transparent; }
 .trace-statement small { color: var(--ui-muted-foreground); font-size: 12px; }
 .trace-statement p { margin: 9px 0 0; color: var(--ui-foreground); font-size: 15px; line-height: 1.8; overflow-wrap: anywhere; }
 
-.evidence-document-passages { margin:26px 0; border:0; border-radius:0; background:transparent; }
-.evidence-document-passages header { padding:20px 0 17px; background:transparent; }
+.evidence-document-passages { margin:0 0 22px; border:0; border-radius:0; background:transparent; }
+.evidence-document-passages header { padding:8px 0 12px; background:transparent; }
 .evidence-document-passages header small { color: var(--ui-muted-foreground); font-size: 12px; font-weight: 700; letter-spacing:.04em; }
 .evidence-document-passages header p { margin: 9px 0 0; color: var(--ui-muted-foreground); font-size: 12px; line-height: 1.6; }
-.evidence-document-passages article { padding:19px 0 21px; border:0; animation:sf-develop-content .65s ease both; }
+.evidence-document-passages article { padding:8px 0 8px 16px; border-left:2px solid var(--evidence-accent); }
+.evidence-document-passages article+article { margin-top:24px; }
+.investigation-evidence-lens.ui-day { --ui-card:var(--evidence-paper); --ui-foreground:var(--evidence-ink); --ui-muted-foreground:var(--evidence-muted); }
+.investigation-evidence-lens.ui-night { --evidence-accent:var(--evidence-night-accent); }
+.investigation-evidence-lens :is(.overlay-head small,.trace-hero small,.trace-statement small,.evidence-document-passages article span,.evidence-document-passages header small) { font-size:14px; }
 .evidence-document-passages article span { color: var(--ui-muted-foreground); font-size: 12px; letter-spacing: .06em; }
-.evidence-document-passages article p { margin: 10px 0 0; color: var(--ui-foreground); font-size: 14px; line-height: 1.8; overflow-wrap: anywhere; }
+.evidence-document-passages article p { margin: 8px 0 0; color: var(--ui-foreground); font-size: 17px; line-height: 1.7; overflow-wrap: anywhere; }
 
 .trace-row {
   padding: 17px 0;

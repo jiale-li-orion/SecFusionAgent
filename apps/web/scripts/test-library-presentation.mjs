@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { build } from 'esbuild'
-const output = await build({ entryPoints: ['src/lib/libraryPresentation.ts'], bundle: true, format: 'esm', platform: 'node', write: false })
-const { groupLibraryMoments, clusterLibraryMaterials, orderIncidentHistory, materialLibraryDate } = await import(`data:text/javascript;base64,${Buffer.from(output.outputFiles[0].text).toString('base64')}`)
+import { loadPresentationModule } from './load-presentation-module.mjs'
+const { groupLibraryMoments, clusterLibraryMaterials, orderIncidentHistory, materialLibraryDate } = await loadPresentationModule('src/lib/libraryPresentation.ts')
 test('timeline distinguishes updates, publication, observation and unknown dates; deduplicates promotion', () => {
   const groups = groupLibraryMoments([{ incident_id: 'i', candidate_id: 'retained', updated_at: '2026-10-02T00:00:00Z', incident_type: 'incident' }], [
     { candidate_id: 'retained', headline: 'duplicate', observed_at: '2026-10-01' },
@@ -52,4 +51,35 @@ test('source date-only publication stays a calendar date rather than becoming ob
   assert.deepEqual(materialLibraryDate({ published_date: '2026-10-14', published_at: null, observed_at: '2026-10-15T01:00:00Z' }), { value: '2026-10-14', published: true, dateOnly: true })
   assert.deepEqual(materialLibraryDate({ published_date: '2026-02-30', published_at: null, observed_at: '2026-10-15T01:00:00Z' }), { value: '2026-10-15T01:00:00Z', published: false, dateOnly: false })
   assert.equal(materialLibraryDate({ published_date: null, published_at: '2026-10-14T23:00:00Z', observed_at: '2026-10-15' }).published, true)
+})
+
+test('an excerpt opens the retained chunk from the precise cited document revision', async () => {
+  const { documentExcerptRef } = await loadPresentationModule('src/lib/api/documents.ts')
+  const sample = { excerpt_chunk_id: 'chunk-one', current_revision: { document_revision_id: 'revision-two' } }
+  assert.equal(documentExcerptRef(sample), 'document-chunk:chunk-one@revision-two')
+  assert.equal(documentExcerptRef({ ...sample, excerpt_chunk_id: null }), null)
+  assert.equal(documentExcerptRef({ ...sample, current_revision: null }), null)
+})
+
+test('generic system-card link captions use only the retained first-page title', async () => {
+  const { retainedDocumentTitle } = await loadPresentationModule('src/lib/retainedTitle.ts')
+  const source = 'anthropic-system-cards'
+  const caption = 'Read system card'
+  const cover = 'System Card:\nClaude Opus 4.6\nFebruary 2026\nanthropic.com'
+  assert.equal(retainedDocumentTitle(caption, source, cover), 'System Card: Claude Opus 4.6')
+  assert.equal(retainedDocumentTitle(caption, source, 'System\nCard:\nClaude\nFable\n5\n&\nClaude\nMythos\n5\nJune\n9,\n2026\nanthropic.com'), 'System Card: Claude Fable 5 & Claude Mythos 5')
+  assert.equal(retainedDocumentTitle('Original editorial title', source, cover), 'Original editorial title')
+  assert.equal(retainedDocumentTitle(caption, 'another-source', cover), caption)
+  assert.equal(retainedDocumentTitle(caption, source, 'An article mentions ' + cover), caption)
+  assert.equal(retainedDocumentTitle(caption, source, 'System Card: Claude'), caption)
+})
+
+test('source analysis status, missing source references and PR merges retain their own scope', async () => {
+  const { evidenceFieldLabel, evidenceValueLabel } = await loadPresentationModule('src/lib/intelligencePresentation.ts')
+  const zh = name => name
+  assert.equal(evidenceFieldLabel('status', zh, 'nvd-cves-2'), 'NVD 分析状态')
+  assert.equal(evidenceValueLabel('status', 'Analyzed', zh), 'Analyzed')
+  assert.equal(evidenceValueLabel('exploit_references', [], zh), '该来源未列出利用参考。')
+  assert.equal(evidenceFieldLabel('github_merged_at', zh), 'PR 合并时间')
+  assert.equal(evidenceValueLabel('github_merged', true, zh), '已合并')
 })

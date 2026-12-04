@@ -2,6 +2,7 @@ import { productTerm } from '../../lib/productVocabulary'
 import { sourceIdentity } from '../../lib/source-identity'
 import { BookOpenText, ExternalLink, FileSearch } from '../ui/icons'
 
+import { documentExcerptRef } from '../../lib/api/documents'
 import { getDocumentByObject, type HotBug, type IncidentDetail } from '../../lib/api'
 import { formatDate, formatValue, humanize } from '../../lib/intelligencePresentation'
 import { useI18n } from '../../lib/i18n'
@@ -39,10 +40,12 @@ export function DocumentIndexDossier({
   document,
   loading,
   error,
+  onEvidence,
 }: {
   document: Awaited<ReturnType<typeof getDocumentByObject>> | null
   loading: boolean
   error: string | null
+  onEvidence: (ref: string) => void
 }) {
   const { text } = useI18n()
   if (loading) {
@@ -52,23 +55,23 @@ export function DocumentIndexDossier({
     return <section className="document-index-dossier is-error"><FileSearch size={18} /><span>{error ?? text('文档索引读取失败', 'Document index read failed')}</span></section>
   }
   const revision = document.current_revision
+  const excerptRef = documentExcerptRef(document)
   const indexed = Object.entries(document.index_status_counts).sort((a, b) => b[1] - a[1])
   return (
     <section className="document-index-dossier">
-      <div className="document-index-head">
-        <div>
-          <small>{text("来源文档", "SOURCE DOCUMENT")}</small>
-          <strong>{revision?.title ?? document.external_object_id}</strong>
-          <span>{revision?.published_at ? formatDate(revision.published_at) : formatDate(document.created_at)}</span>
-        </div>
-        <div>
-          <small>{text('来源', 'SOURCE')}</small>
-          <strong>{sourceIdentity(document.source_id).name}</strong>
-          <span>{text('已保留原始材料', 'Original material retained')}</span>
-        </div>
+      <div className="document-byline">
+        <strong>{sourceIdentity(document.source_id).name}</strong>
+        <span>{revision?.published_at ? text('发布于', 'Published') : text('收录于', 'Retained')} {formatDate(revision?.published_at ?? document.created_at)}</span>
       </div>
-      {document.source_excerpt && <div className="document-source-excerpt"><small>{text("正文节选", "SOURCE EXCERPT")}</small><p>{document.source_excerpt}</p></div>}
+      {document.source_excerpt && <div className="document-source-excerpt">
+        <h2>{text('正文节选', 'Source excerpt')}</h2>
+        <p>{document.source_excerpt}</p>
+        {excerptRef && <button type="button" className="document-verify" onClick={() => onEvidence(excerptRef)}>
+          <FileSearch size={16}/>{text('核对节选出处', 'Inspect cited passage')}
+        </button>}
+      </div>}
       <details className="document-index-details"><summary>{text("修订、索引与来源详情", "Revision, index and provenance")}</summary>
+      <p>{text('来源文档', 'Source document')} · {revision?.title ?? document.external_object_id}</p>
       <p>{text("解析方式", "Parser")}: {revision ? `${revision.parser_name}@${revision.parser_version}` : text("未记录", "Not recorded")}</p><div className="document-index-measures">
         <div><small>CHUNKS</small><strong>{document.chunk_count}</strong><span>{text('来源分段', 'Source chunks')}</span></div>
         <div><small>EMBEDDED</small><strong>{document.embedded_chunk_count}</strong><span>{document.embedding_models.join(' · ') || text('未记录向量模型', 'No embedding model recorded')}</span></div>

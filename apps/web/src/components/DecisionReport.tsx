@@ -1,72 +1,104 @@
-import type { ReactNode } from 'react'
-import { Link2 } from './ui/icons'
+import { archivedChatNote, conversationalText, hasSubstantiveReport, readerObjectText, savedReply } from '../lib/conversationPresentation'
+import { readerAnswerFields } from '../lib/decisionFields'
+import { decisionEvidenceRefs, decisionLead, decisionOutcome, decisionOutcomeLabel, type OpenEvidence } from '../lib/decisionPresentation'
+import { decisionSearchReceipt, previousSearchSources } from '../lib/questionSources'
+import { SearchSources } from './questions/SearchSources'
+import { EvidenceCitation } from './questions/EvidenceCitation'
 import type { DecisionView } from '../lib/api'
 import { useI18n } from '../lib/i18n'
 
-/** Presentation of the persisted M6 result; never a second decision authority. */
-export function DecisionReport({ decision, onEvidence, dialogue = false }: { decision: DecisionView; onEvidence: (ref: string) => void; dialogue?: boolean }) {
-  const { text } = useI18n()
-  const refs = [...new Set([
-    ...decision.citations.map((citation) => citation.evidence_ref),
-    ...decision.conclusions.flatMap((conclusion) => conclusion.evidence_refs),
-  ])]
-  const evidenceBoundary = ['evidence_insufficient', 'evidence_validation_failed', 'no_bound_investigation_target'].includes(decision.stop_reason)
-  const boundaries = [
-    { label: text('来源冲突', 'SOURCE CONFLICTS'), items: decision.conflicts, tone: 'conflict' },
-    { label: text('尚未确认', 'UNKNOWNS'), items: decision.unknowns, tone: 'unknown' },
-    { label: text('研判前提', 'ASSUMPTIONS'), items: decision.assumptions, tone: 'assumption' },
-  ]
-  const answerFields = Object.keys(decision.answer).length > 0 && <dl className="decision-answer-fields">
-    {Object.entries(decision.answer).map(([key, value]) => <div key={key}><dt>{answerLabel(key, text)}</dt><dd><AnswerValue value={value} /></dd></div>)}
-  </dl>
-  const conclusions = decision.conclusions.map((conclusion, index) => ({ conclusion, index }))
-  const findings = dialogue ? conclusions.filter(({ conclusion }) => conclusion.type !== 'fact') : conclusions
-  const primary = findings.length > 0 ? findings : conclusions
-  const supportingFacts = dialogue && findings.length > 0 ? conclusions.filter(({ conclusion }) => conclusion.type === 'fact') : []
-  const paragraphs = dialogue ? decision.report_paragraphs ?? [] : []
-  const renderConclusion = ({ conclusion, index }: (typeof conclusions)[number]) => <article key={index}>
-    <small>{String(index + 1).padStart(2, '0')} / {conclusionLabel(conclusion.type, text)}</small>
-    <p>{conclusion.statement}</p>
-    <div className="decision-report-citations">{[...new Set(conclusion.evidence_refs)].map((ref) => <button type="button" key={ref} onClick={() => onEvidence(ref)}><Link2 size={12} />{text('证据', 'EVIDENCE')} {refs.indexOf(ref) + 1}</button>)}</div>
-  </article>
-  return (
-    <div className="decision-report">
-      <div className="decision-report-citations"><a href={`/api/v1/decisions/${encodeURIComponent(decision.decision_id)}/report.html`} target="_blank" rel="noopener noreferrer">{text('打开完整报告', 'Open full report')}</a></div>
-      {decision.report_summary && <section className="decision-report-narrative" aria-label={text('摘要', 'Summary')}><p>{decision.report_summary.text}</p><div className="decision-report-citations">{decision.report_summary.evidence_refs.map(ref => <button type="button" key={ref} onClick={() => onEvidence(ref)}>{text('证据', 'Evidence')} {refs.indexOf(ref) + 1}</button>)}</div></section>}
-      {paragraphs.length > 0 && <section className="decision-report-narrative" aria-label={evidenceBoundary ? text('证据边界说明', 'Evidence boundary') : text('研究报告', 'Research report')}>
-        <small>{evidenceBoundary ? text('证据边界 · 暂无可核验结论', 'EVIDENCE BOUNDARY · NO VERIFIED CONCLUSION') : text('研究报告 · 基于可追溯证据', 'RESEARCH REPORT · TRACEABLE EVIDENCE')}</small>
-        {paragraphs.map((paragraph, index) => <div className="decision-report-paragraph" key={`${index}:${paragraph.text}`}>
-          <p>{paragraph.text}</p>
-          {paragraph.evidence_refs.length > 0 && <div className="decision-report-citations">{[...new Set(paragraph.evidence_refs)].map(ref => <button type="button" key={ref} onClick={() => onEvidence(ref)} title={ref}><Link2 size={12} />{text('证据', 'EVIDENCE')} {refs.indexOf(ref) + 1}</button>)}</div>}
-        </div>)}
-      </section>}
-      {paragraphs.length > 0
-        ? <details className="decision-report-facts"><summary>{evidenceBoundary ? text('查看判断状态', 'Inspect decision status') : text('查看经验证的决策字段与结论', 'Inspect validated decision fields and findings')}</summary>{answerFields}<div className="decision-report-conclusions">{conclusions.map(renderConclusion)}</div></details>
-        : <><div className="decision-report-conclusions">{primary.map(renderConclusion)}</div>{supportingFacts.length > 0 && <details className="decision-report-facts"><summary>{text(`支撑事实 · ${supportingFacts.length}`, `SUPPORTING FACTS · ${supportingFacts.length}`)}</summary><div className="decision-report-conclusions">{supportingFacts.map(renderConclusion)}</div></details>}{answerFields && (decision.conclusions.length === 0 ? answerFields : <details className="decision-report-coordinate"><summary>{text('决策字段', 'Decision fields')}</summary>{answerFields}</details>)}</>}
-      {boundaries.filter(({ items }) => items.length > 0 && !(dialogue && evidenceBoundary)).map(({ label, items, tone }) => <section className={`decision-report-boundary boundary-${tone}`} key={tone}><h3>{label}</h3><ul>{items.map((item, index) => <li key={index}>{item}</li>)}</ul></section>)}
-      {refs.length > 0 && <details className="decision-report-sources"><summary>{text(`全部证据 · ${refs.length}`, `ALL EVIDENCE · ${refs.length}`)}</summary><div className="decision-report-citations">{refs.map((ref, index) => <button type="button" key={ref} onClick={() => onEvidence(ref)} title={ref}><Link2 size={12} />{text('证据', 'EVIDENCE')} {index + 1}</button>)}</div></details>}
-      <details className="decision-report-coordinate"><summary>{text('研判坐标', 'DECISION COORDINATES')}</summary><dl><dt>ID</dt><dd>{decision.decision_id}</dd><dt>REV</dt><dd>{decision.case_revision}</dd><dt>STOP</dt><dd>{decision.stop_reason}</dd><dt>TIME</dt><dd>{new Date(decision.created_at).toLocaleString()}</dd></dl></details>
+type Props = { decision: DecisionView; onEvidence: OpenEvidence; dialogue?: boolean; question?: string; caseReport?: boolean; isFollowUp?: boolean }
+export function DecisionReport({ decision, onEvidence, dialogue = false, question = '', caseReport = false, isFollowUp = false }: Props) {
+  const { text, language } = useI18n()
+  const refs = decisionEvidenceRefs(decision)
+  const outcome = decisionOutcome(decision)
+  const search = decisionSearchReceipt(decision)
+  const display = (value: string) => dialogue ? readerObjectText(value, language) : value
+  const archive = dialogue ? archivedChatNote(decision, question, isFollowUp, language) : null
+  const conversation = dialogue && !caseReport ? conversationalText(decision, language, question) : null
+  if (conversation && !archive) {
+    const previous = previousSearchSources(decision)
+    const previousByUrl = new Map(previous?.sources.map(item => [item.url, item]))
+    const linked = (value: string) => value.split(/(https:\/\/[^\s]+)/g).map((part, index) => {
+      const item = previousByUrl.get(part) ?? previousByUrl.get(`${part}/`)
+      return item ? <a key={index} href={item.url} title={item.title} target="_blank" rel="noopener noreferrer">{new URL(item.url).hostname}</a> : part
+    })
+    return <div className="decision-report qa-conversation-copy" data-outcome={outcome}>
+      {conversation.map((paragraph, index) => <p key={index}>{previous ? linked(display(paragraph)) : display(paragraph)}</p>)}
+      {search && <SearchSources receipt={search} onEvidence={onEvidence} />}
+      {previous && !conversation.some(value => previous.sources.some(item => value.includes(item.url))) && <SearchSources receipt={previous} previous onEvidence={onEvidence} />}
     </div>
-  )
-}
-
-function AnswerValue({ value }: { value: unknown }): ReactNode {
-  if (value === null || value === undefined) return '—'
-  if (Array.isArray(value)) return <ul>{value.map((item, index) => <li key={index}><AnswerValue value={item} /></li>)}</ul>
-  if (typeof value === 'object') return <dl>{Object.entries(value).map(([key, item]) => <div key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd><AnswerValue value={item} /></dd></div>)}</dl>
-  return String(value)
-}
-
-function conclusionLabel(kind: string, text: (zh: string, en: string) => string) {
-  const labels: Record<string, [string, string]> = { fact: ['事实', 'FACT'], inference: ['推断', 'INFERENCE'], recommendation: ['建议', 'RECOMMENDATION'] }
-  return labels[kind] ? text(...labels[kind]) : kind
-}
-
-function answerLabel(key: string, text: (zh: string, en: string) => string) {
-  const labels: Record<string, [string, string]> = {
-    cve_id: ['漏洞编号', 'CVE'], package: ['软件包', 'PACKAGE'], first_fixed_version: ['首个修复版本', 'FIRST FIXED VERSION'],
-    affected_versions: ['受影响版本', 'AFFECTED VERSIONS'], summary: ['研判摘要', 'SUMMARY'], answer: ['回答', 'ANSWER'],
-    remediation: ['修复建议', 'REMEDIATION'], severity: ['严重性', 'SEVERITY'], cvss: ['CVSS 评分', 'CVSS'],
   }
-  return labels[key] ? text(...labels[key]) : key.replaceAll('_', ' ')
+
+  const gap = outcome === 'missing' || outcome === 'unverified' || outcome === 'needs_target'
+  const searchSources = new Map(search?.sources.map(item => [item.evidence_ref, item]))
+  const sourceRefs = new Map(decision.citations.map(item => [item.evidence_ref, item.source_ref]))
+  const citations = (items: string[], inline = false) => {
+    if (!items.length) return null
+    const Tag = inline ? 'span' : 'div'
+    return <Tag className={inline ? 'decision-report-citations qa-inline-citations' : 'decision-report-citations'}>{[...new Set(items)].map(ref => <EvidenceCitation key={ref} evidenceRef={ref} index={refs.indexOf(ref)} sourceRef={sourceRefs.get(ref)} searchSource={searchSources.get(ref)} onOpen={onEvidence} inline />)}</Tag>
+  }
+  if (archive) return <div className="decision-report qa-conversation-copy" data-outcome="needs_target">
+    <p>{archive.message}</p>
+    {(archive.excerpts.length > 0 || refs.length > 0 || search) && <details className="decision-report-sources"><summary>{archive.excerpts.length ? text('查看历史词典摘录', 'View the archived dictionary excerpt') : text('查看当时留存的材料', 'View retained material')}</summary>
+      {archive.excerpts.map(value => <p key={value}>{display(value)}</p>)}{citations(refs)}{search && <SearchSources receipt={search} onEvidence={onEvidence} />}
+    </details>}
+  </div>
+  const prose = (value: string, evidence: string[], lead = false) => {
+    const body = display(value)
+    if (!dialogue) return <><p>{body}</p>{!gap && citations(evidence)}</>
+    const first = lead ? body.match(/^[^\n]*?(?:[。！？]|[.!?](?=\s|$)|(?=\n|$))/u)?.[0] : ''
+    return <p>{first ? <><strong className="qa-answer-first-sentence">{first}</strong>{body.slice(first.length)}</> : body}{!gap && citations(evidence, true)}</p>
+  }
+  const summary = decisionLead(decision)
+  const paragraphs = dialogue ? (decision.report_paragraphs ?? []).filter(p =>
+    p.text !== summary?.text || p.evidence_refs.some(ref => !summary.evidence_refs.includes(ref)),
+  ) : []
+  const narrative = [...(summary ? [summary] : []), ...paragraphs]
+  const textAlreadyShown = new Set(narrative.map(item => item.text.trim()))
+  const conclusions = decision.conclusions.filter(item => !dialogue || (!narrative.length && !textAlreadyShown.has(item.statement.trim())))
+  for (const item of conclusions) textAlreadyShown.add(item.statement.trim())
+  const fallback = dialogue && !narrative.length ? savedReply(decision).filter(value => !textAlreadyShown.has(value)) : []
+  for (const item of fallback) textAlreadyShown.add(item)
+  const fields = readerAnswerFields(decision.answer, text)
+  const inlineRefs = new Set([...narrative.flatMap(item => item.evidence_refs), ...conclusions.flatMap(item => item.evidence_refs)])
+  const boundaries = [
+    { label: text('来源分歧', 'Source disagreements'), items: decision.conflicts, tone: 'conflict' },
+    { label: text('待核实', 'Open questions'), items: decision.unknowns, tone: 'unknown' },
+    { label: text('判断前提', 'Assumptions'), items: decision.assumptions, tone: 'assumption' },
+  ].map(section => ({...section, items:[...new Set(section.items.map(item => item.trim()))].filter(item => item && !/^[a-z][a-z\d]*(_[a-z\d]+)+$/.test(item) && (!dialogue || !textAlreadyShown.has(item)))})).filter(section=>section.items.length)
+  const substantive = hasSubstantiveReport(decision, caseReport)
+  const reportLink = substantive && (!dialogue || !gap)
+  const hasProse = Boolean(narrative.length || fallback.length || conclusions.length)
+  const emptyReply = dialogue && !hasProse && !fields.length && !boundaries.length && !refs.length && !search
+  const fieldValues = <dl className="decision-answer-fields">{fields.map(item => <div key={item.key}><dt>{item.label}</dt><dd>{display(item.values.join(' · '))}</dd></div>)}</dl>
+
+  return <div className="decision-report" data-outcome={outcome}>
+    {dialogue && outcome !== 'answered' && <p className="decision-outcome">{decisionOutcomeLabel(outcome, text)}</p>}
+    {summary && <section className="decision-report-narrative" aria-label={text('摘要', 'Summary')}>{prose(summary.text, summary.evidence_refs, true)}</section>}
+    {paragraphs.length > 0 && <section className="decision-report-narrative" aria-label={text('回答正文', 'Answer')}>
+      {paragraphs.map((p, i) => <div className="decision-report-paragraph" key={i}>{prose(p.text, p.evidence_refs, !summary && i === 0)}</div>)}
+    </section>}
+    {fallback.map((value, index) => <div className="decision-report-narrative" key={value}>{prose(value, [], index === 0)}</div>)}
+    {conclusions.length > 0 && <div className="decision-report-conclusions">{conclusions.map((item,index) => <article key={index}>
+      <small>{conclusionLabel(item.type, text)}</small>{prose(item.statement, item.evidence_refs, !narrative.length && !fallback.length && index === 0)}
+    </article>)}</div>}
+    {fields.length > 0 && (dialogue && hasProse ? <details className="decision-report-facts"><summary>{text('关键字段', 'Key fields')}</summary>{fieldValues}</details> : fieldValues)}
+    {emptyReply && <p className="qa-muted">{text('本回合没有留存可展示的答复正文。', 'No displayable reply text was retained for this turn.')}</p>}
+    {boundaries.map(section => <section className={`decision-report-boundary boundary-${section.tone}`} key={section.tone}>
+      <h3>{section.label}</h3><ul>{section.items.map((item, i)=><li key={i}>{display(item)}</li>)}</ul>
+    </section>)}
+    {dialogue && !gap && citations(refs.filter(ref => !inlineRefs.has(ref)))}
+    {dialogue && search && (!gap || !refs.length) && <SearchSources receipt={search} onEvidence={onEvidence} />}
+    {refs.length > 0 && (!dialogue || gap) && <details className="decision-report-sources"><summary>{text(`已核对的来源 · ${refs.length}`, `Sources checked · ${refs.length}`)}</summary>{citations(refs)}</details>}
+    {reportLink && <div className="decision-report-footer"><a href={`/api/v1/decisions/${encodeURIComponent(decision.decision_id)}/report.html`} target="_blank" rel="noopener noreferrer">{text('打开完整报告', 'Open full report')}</a></div>}
+    {!dialogue && substantive && <details className="decision-report-coordinate"><summary>{text('研判坐标', 'Decision coordinates')}</summary><dl>
+      <dt>ID</dt><dd>{decision.decision_id}</dd><dt>REV</dt><dd>{decision.case_revision}</dd>
+      <dt>STOP</dt><dd>{decision.stop_reason}</dd><dt>TIME</dt><dd>{new Date(decision.created_at).toLocaleString(language === 'zh' ? 'zh-CN' : 'en-US')}</dd>
+    </dl></details>}
+  </div>
+}
+function conclusionLabel(kind: string, text: (zh: string, en: string) => string) {
+  const labels: Record<string, [string, string]> = { fact: ['事实', 'Fact'], inference: ['推断', 'Inference'], recommendation: ['建议', 'Recommendation'] }
+  return labels[kind] ? text(...labels[kind]) : text('结论', 'Finding')
 }

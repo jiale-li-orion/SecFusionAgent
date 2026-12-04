@@ -1,3 +1,4 @@
+import { modelFailureMessage } from '../../lib/taskPresentation'
 import { BrainCircuit, Braces, Link2, Waypoints } from '../ui/icons'
 import { useNavigate } from 'react-router-dom'
 import type { AgentTaskDetail } from '../../lib/api/agents'
@@ -29,6 +30,7 @@ export function TaskModelLedger({ attempts }: { attempts: ModelAttempt[] }) {
     <div className="task-events-title"><BrainCircuit size={14} /><strong>{text('模型调用记录', 'Model calls')}</strong><span>{attempts.length}</span></div>
     {attempts.length ? <div className="task-model-ledger">{attempts.map(item => <article key={item.model_attempt_id} className={`task-model-attempt status-${item.status}`}>
       <div className="task-model-head"><BrainCircuit size={19} /><span><small>{text(`第 ${item.ordinal} 次调用`, `Attempt ${item.ordinal}`)}</small><strong>{item.actual_model}</strong></span><b>{item.status === 'succeeded' ? text('已完成', 'Completed') : item.status === 'failed' ? text('调用失败', 'Failed') : text('状态待确认', 'Review state')}</b></div>
+      {item.status === 'failed' && modelFailureMessage(item.failure_code, text) && <p className="ops-recorded-failure">{modelFailureMessage(item.failure_code, text)}</p>}
       {item.requested_model !== item.actual_model && <p>{text('请求模型', 'Requested model')} · {item.requested_model}</p>}
       <div className="task-model-usage"><span>{item.usage_source === 'provider_exact' ? text('提供方精确用量', 'Provider-reported usage') : text('提供方未返回用量', 'Provider usage unavailable')}</span><strong>{item.total_tokens == null ? '—' : `${item.total_tokens.toLocaleString()} tokens`}</strong></div>
       <div className="task-model-breakdown"><span>{item.input_tokens ?? '—'} in</span><span>{item.output_tokens ?? '—'} out</span>{item.reasoning_tokens != null && <span>{item.reasoning_tokens} reasoning</span>}<span>{item.latency_ms == null ? '—' : `${item.latency_ms} ms`}</span></div>

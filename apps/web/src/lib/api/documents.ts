@@ -36,6 +36,12 @@ export type ProductDocument = {
   } | null
 }
 
+export function documentExcerptRef(document: Pick<ProductDocument, 'excerpt_chunk_id' | 'current_revision'>): string | null {
+  const chunk = document.excerpt_chunk_id
+  const revision = document.current_revision?.document_revision_id
+  return chunk && revision ? `document-chunk:${chunk}@${revision}` : null
+}
+
 export async function getDocumentByObject(objectId: string): Promise<ProductDocument> {
   const response = await fetch(`/api/v1/documents/by-object/${encodeURIComponent(objectId)}`)
   if (!response.ok) throw new Error(response.status === 404 ? 'Document not found' : `Document read failed (${response.status})`)
